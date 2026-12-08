@@ -30,6 +30,12 @@ API = '31'                       # the API the host is built for (dm/android/bui
 LOADER = 'libadrenotools.so'     # the one the host dlopens by name: it goes into the app's native library folder
 
 
+def ndk_tool(bin_: Path, name: str) -> Path:
+    """The NDK's program under this host's naming: Windows ships them with .exe, the other hosts without."""
+    exe = bin_ / f'{name}.exe'
+    return exe if exe.is_file() else bin_ / name
+
+
 def find_ndk(given):
     """The NDK with the compiler: the one that was named, else the one in the environment, else the newest in the SDK.
     r27c is the one the repository's tools are built with (porter/config.py), so it is preferred when the SDK has it"""
@@ -61,11 +67,11 @@ def main():
         print('>> no Android NDK: the driver loader is not built (a driver the player imports will not load)')
         return 1
     bin_ = ndk / 'toolchains' / 'llvm' / 'prebuilt' / ('darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64') / 'bin'
-    if not (bin_ / 'clang++').is_file():
+    if not ndk_tool(bin_, 'clang++').is_file():
         for host in sorted(p.name for p in (ndk / 'toolchains' / 'llvm' / 'prebuilt').iterdir()):
-            if (ndk / 'toolchains' / 'llvm' / 'prebuilt' / host / 'bin' / 'clang++').is_file():
+            if ndk_tool(ndk / 'toolchains' / 'llvm' / 'prebuilt' / host / 'bin', 'clang++').is_file():
                 bin_ = ndk / 'toolchains' / 'llvm' / 'prebuilt' / host / 'bin'; break
-    cxx = str(bin_ / 'clang++')
+    cxx = str(ndk_tool(bin_, 'clang++'))
     if not Path(cxx).is_file():
         print(f'>> no clang++ in {bin_}: the driver loader is not built (a driver the player imports will not load)')
         return 1
@@ -80,7 +86,7 @@ def main():
     for name, files, extra in libs:
         o = out / name
         # C hooks must keep the unmangled symbol names the Android loader resolves.
-        compiler = cxx if any(f.suffix == '.cpp' for f in files) else str(bin_ / 'clang')
+        compiler = cxx if any(f.suffix == '.cpp' for f in files) else str(ndk_tool(bin_, 'clang'))
         cmd = [compiler] + flags + [str(f) for f in files] + ['-o', str(o), f'-Wl,-soname,{name}'] + link + extra
         r = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
         if r.returncode:
@@ -88,7 +94,7 @@ def main():
             print(f'>> {name} did not build')
             return r.returncode
         # the symbols are of no use in the APK (the game's own page lists the libraries, not their symbols)
-        strip = bin_ / 'llvm-strip'
+        strip = ndk_tool(bin_, 'llvm-strip')
         if strip.is_file():
             subprocess.run([str(strip), '--strip-unneeded', str(o)], capture_output=True, text=True)
         print(f'   {name:32} {o.stat().st_size / 1024:8.0f} KB')

@@ -48,7 +48,7 @@ def main():
         for f in sorted(out.iterdir()):
             if f.is_file():
                 print(f'   {f.name:40} {f.stat().st_size / 1024:8.0f} KB')
-        exe = out / (f'{name}.exe' if os.name == 'nt' else name)
+        exe = out / (f'{name}.exe' if a.runtime.startswith('win') else name)   # the apphost's name follows the target runtime, not the host
         if not exe.exists():
             print(f'>> no executable in {out}')
             return 1

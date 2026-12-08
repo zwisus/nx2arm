@@ -598,6 +598,17 @@ def dotnet_runtime(cache):
     return item
 
 
+def tree_mode(path: Path) -> int:
+    """The mode a Linux program needs: 0755 for an ELF binary or a script with a shebang, 0644 for anything else.
+
+    A host without an execute bit (Windows) has none to read, and the phone cannot start a 0644 program: the
+    file's own first bytes decide instead."""
+    try:
+        with path.open('rb') as f: head = f.read(128)
+    except OSError: return 0o644
+    return 0o755 if head[:4] == b'\x7fELF' or head[:2] == b'#!' else 0o644
+
+
 def add_tree(out: tarfile.TarFile, source: Path, prefix: str) -> int:
     """Adds a folder to the archive, under [prefix]. The bytes it holds are returned."""
     if not source.exists(): return 0
@@ -606,6 +617,7 @@ def add_tree(out: tarfile.TarFile, source: Path, prefix: str) -> int:
         rel = path.relative_to(source).as_posix()
         member = out.gettarinfo(str(path), arcname=f'{prefix}/{rel}')
         if member.isreg():
+            member.mode = tree_mode(path)
             with path.open('rb') as f:
                 out.addfile(member, f)
             size += member.size
