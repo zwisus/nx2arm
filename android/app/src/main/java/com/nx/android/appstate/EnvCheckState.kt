@@ -115,10 +115,11 @@ class EnvCheckState @Inject constructor(
     var phantomKnown by mutableStateOf(false); private set
 
     /**
-     * The game profiles the player imported.
+     * The game profiles the player has.
      *
-     * The app does not carry them (they are half a gigabyte of shader tables): the player imports a package into their own
-     * folder, and the porter finds them there. The count and the package's revision come from the receipt the import wrote.
+     * The package is half a gigabyte of shader tables: the app carries it in its own assets and imports it into the player's
+     * folder when they have none (seedBundledProfiles), and the player can import another one over it - the porter merges.
+     * The count and the package's revision come from the receipt the import wrote.
      *
      * The app carries the manifest of the package this build made (its name, its digest), so it can say whether the player
      * imported that one: the digests are compared, not the versions - a package that is not this build's is not wrong, it is
@@ -170,6 +171,9 @@ class EnvCheckState @Inject constructor(
     /** A read of the limit is running: another one does not start */
     @Volatile private var phantomReading = false
 
+    /** The bundled package's import was tried: a failure is not tried again before the next start */
+    @Volatile private var bundledSeedTried = false
+
     /** Reads the facts again */
     fun refresh() {
         seedEdgeConfig()
@@ -181,6 +185,7 @@ class EnvCheckState @Inject constructor(
         known = true
         readExpectedProfiles()
         readProfiles()
+        seedBundledProfiles()
         refreshPhantom()
     }
 
@@ -247,8 +252,8 @@ class EnvCheckState @Inject constructor(
     /**
      * The package this build made, read from the app's own assets (profiles.json: the name, the digest, the revision).
      *
-     * The app does not carry the package itself - only this, a few hundred bytes - so the player can be told whether the
-     * package they imported is the one of this build.
+     * The name is also where the package itself sits in the assets (assets/profiles/<name>), so the app can import
+     * its own without a second artifact; the digest is what tells whether what the player has is that one.
      */
     private fun readExpectedProfiles() {
         profilesExpected = ""
@@ -364,12 +369,49 @@ class EnvCheckState @Inject constructor(
         Handler(Looper.getMainLooper()).post(block)
     }
 
+    /**
+     * The profiles package this build carries in its own assets, imported when the player has none.
+     *
+     * The app ships the package (assets/profiles/<the manifest's own name>), so a fresh install needs no second
+     * artifact: the porter imports it into the player's layer the first time the environment is ready. A layer that
+     * already holds profiles is left alone - that package is the player's (this build's, an older one, or one the
+     * online update fetched), and the import merges anyway, but the app never replaces what the player has.
+     */
+    private fun seedBundledProfiles() {
+        if (bundledSeedTried || importingProfiles || !envReady) return
+        val name = profilesExpectedName
+        if (name.isBlank() || profilesCount > 0) return
+        val asset = "profiles/$name"
+        if (runCatching { app.assets.open(asset).close() }.isFailure) return   // the app carries no package
+        bundledSeedTried = true
+        importingProfiles = true
+        profilesMessage = ""
+        thread(name = "profiles-seed") {
+            val copied = runCatching { copyAssetToImportDir(asset) }.getOrNull()
+            if (copied == null) {
+                importingProfiles = false
+                profilesMessage = "the bundled package could not be read"
+                return@thread
+            }
+            importPackage(copied) { _, _ -> }
+        }
+    }
+
     /** The copy into the app's own folder: the guest sees the app's files, not the phone's storage */
     private fun copyToImportDir(packageFile: File): File {
         val dir = File(paths.files, "import")
         dir.mkdirs()
         val dst = File(dir, "profiles.zip")
         packageFile.inputStream().use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
+        return dst
+    }
+
+    /** The same copy, out of the app's own assets (the bundled package) */
+    private fun copyAssetToImportDir(asset: String): File {
+        val dir = File(paths.files, "import")
+        dir.mkdirs()
+        val dst = File(dir, "profiles.zip")
+        app.assets.open(asset).use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
         return dst
     }
 

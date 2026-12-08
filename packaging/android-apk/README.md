@@ -38,7 +38,8 @@ The whole environment travels in **one gzip tar** in the APK's assets:
 | `assets/payload.pkg` | the environment: the rootfs and the tool's tree (the compiler, the .NET runtime) — 178 MB in the APK, 553 MB unpacked |
 | `assets/payload-stamp` | the SHA-256 of that archive: the version stamp, one number for the whole environment |
 | `assets/manifest.json` | what is in there (the payload's size, the Python modules) |
-| `assets/profiles.json` | the manifest of the game profiles — the profiles themselves are a separate artifact the player imports |
+| `assets/profiles.json` | the manifest of the game profiles package (its name, digest and revision) |
+| `assets/profiles/<name>.zip` | the game profiles package itself: the app imports it when the player has none, so a fresh install needs no second artifact |
 | `assets/configs/edge/` | the global build config: the shared core of the edge ref over this build's tree, seeded into `files/configs/edge` on the first start |
 | `assets/drivers/` | the Vulkan driver (Turnip) |
 
@@ -112,8 +113,8 @@ build, no edge config). `--edge-ref <ref>` names the edge config's edge side (de
 An edge build cuts a second profiles package, the rolling one: the edge config carries the shared
 core's diff and never the game profiles, so a game the edge line adds reaches the player only through
 `nx2arm-profiles-rolling-r<revision>-<edge commit>.zip` — the edge ref's games tree (a superset of the
-frozen one), with a receipt that names the edge commit and the edge tree's own profile list. The APK's
-own `assets/profiles.json` stays the frozen package's manifest, and the two zips land in the same cache
+frozen one), with a receipt that names the edge commit and the edge tree's own profile list. The APK
+carries the frozen package (its manifest and the zip itself), and the two zips land in the same cache
 folder, so the release upload (a wildcard) carries both. A dev build (`--payload-ref HEAD` or no refs)
 or a main release (the tag is the frozen trunk's commit) skips the rolling package — its games tree
 would be the frozen one — and the build says so.
@@ -123,9 +124,9 @@ so the workflow fetches `arm` by name and builds with `--payload-ref arm --edge-
 release's tag is the frozen trunk's commit, so its edge diff is empty and the APK ships no edge
 config; an edge release's tag is on the edge line, and its APK carries the merge channel.
 
-The payload is what makes the APK big (178 MB of it; the APK is 215 MB). The environment itself lives in the app's
-own folder, so a build that leaves the payload out keeps it: the app sees that the environment is there and only
-runs its check.
+The payload is what makes the APK big (178 MB of it), the profiles package next (about 100 MB). The environment
+itself lives in the app's own folder, so a build that leaves the payload out keeps it: the app sees that the
+environment is there and only runs its check.
 
 The script needs the `gh` CLI (the rootfs comes from the public supply channel
 `NixPort/nixport-rootfs@payload-latest`), Python 3.11+, the Android SDK and the .NET SDK (the C# tools are built

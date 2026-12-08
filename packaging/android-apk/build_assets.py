@@ -48,7 +48,7 @@ SKIP_SOURCES = {'DroidSansFallbackFull.ttf', 'OpenSans-Regular.ttf'}
 MODULES = ['lz4', 'capstone', 'pillow', 'fonttools', 'pyyaml', 'pycryptodome', 'backports.zstd']
 # The NuGet packages the C# tools need (nx_extract reads the NCAs): the phone restores them from its own folder.
 NUGET = [('LibHac', '0.19.0')]
-# A game profile folder (dm/games/<title ID>): the app does not carry the profiles (the player imports them)
+# A game profile folder (dm/games/<title ID>): the tool tree never carries them (the app carries the cut package)
 PROFILE_DIR = re.compile(r'^[0-9A-F]{16}$')
 
 
@@ -57,7 +57,7 @@ def copy_tree(src: Path, dst: Path, skip=SKIP_DIRS):
     for p in sorted(src.rglob('*')):
         rel = p.relative_to(src)
         if any(part in skip for part in rel.parts): continue
-        if in_profile_dir(rel): continue   # the game profiles: the player imports them (porter profiles import), the app does not carry them
+        if in_profile_dir(rel): continue   # the game profiles: they travel as the cut package, not in the tool tree
         if p.name in SKIP_FILES or p.name in SKIP_SOURCES or p.name.endswith(('.pyc', '.apk', '.dmsv', '.spv', '.pdb')): continue   # the debug symbols carry the build machine's paths
         target = dst / rel
         if p.is_dir():
@@ -73,10 +73,11 @@ def copy_tree(src: Path, dst: Path, skip=SKIP_DIRS):
 
 
 def in_profile_dir(rel: Path):
-    """The path is inside a game profile folder (dm/games/<title ID>/): the profiles are not carried by the app.
+    """The path is inside a game profile folder (dm/games/<title ID>/): the tool tree does not carry the profiles.
 
-    The player imports them instead (porter profiles import): the profile folders are half a gigabyte of shader tables, and the app's
-    update would copy them again with every release. The tools that read a profile (game.py, the shader tools, the host build) find the
+    They travel as the package cut from them (cut_profiles), which the app carries and the player can import over:
+    the profile folders are half a gigabyte of shader tables, and the environment's archive would hold them again
+    with every release. The tools that read a profile (game.py, the shader tools, the host build) find the
     imported ones through DM_GAMES_DIR.
     """
     parts = rel.parts
@@ -109,7 +110,7 @@ def stage_ref(ref: str, staging: Path, repo: Path = REPO) -> Path:
 
 
 def profiles_out(cache: Path):
-    """Where the game profiles package goes: beside the assets, not in them"""
+    """Where the game profiles package is cut: beside the assets (the APK's copy is taken from here)"""
     d = cache / 'profiles'
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -119,8 +120,8 @@ def cut_profiles(games: Path, out: Path, revision: Path = None, commit: str = ''
                  manifest_name: str = 'profiles.json'):
     """Cuts the game profiles package and returns (its manifest, the package's path).
 
-    The package is the app's second artifact: the app carries only the manifest (the package's name, its digest
-    and its revision), so the player can tell whether the package they imported is the one this build made.
+    The package is the app's second artifact: the app carries it and its manifest (the package's name, its digest
+    and its revision), so the player can tell whether the package they have is the one this build made.
 
     [revision] is the porter/revision.py of the tree the profiles come from: with --payload-ref the profiles
     are another ref's, and the package's label is that tree's, not this checkout's. [commit] overrides the
@@ -853,11 +854,10 @@ def main():
     # own manifest stops the build here.
     stage_engine(engine_package(cache), out)
 
-    # The game profiles: the app does not carry them (half a gigabyte of shader tables), the player imports a
-    # package into their own folder. The package is cut here, beside the app that does not carry it, and the
-    # app carries only its manifest: the package's name, its digest and its revision. The player compares that
-    # with the receipt of what they imported, so the app can say whether there is a newer package - no version
-    # rule, no nagging.
+    # The game profiles: half a gigabyte of shader tables, cut into one package here. The app carries that
+    # package and imports it when the player has none; the manifest beside it (the package's name, its digest
+    # and its revision) is what tells the app whether what the player has is the one this build made - no
+    # version rule, no nagging.
     print('>> the game profiles package')
     # the profiles come from the same tree as the tool tree: the main-channel APK lists the trunk's games,
     # not the edge line's new ones
@@ -865,6 +865,12 @@ def main():
     profiles_manifest, profiles_zip = cut_profiles(tree_src / 'nxnative/dm/games', profiles_out(cache),
                                                    revision=revision if revision.is_file() else None)
     (apk / 'profiles.json').write_text(json.dumps(profiles_manifest, indent=2) + '\n')
+    # The package itself travels in the app as well, under the manifest's own name: the app imports it when the
+    # player has no profiles yet, so a fresh install needs no second artifact. The tool tree still never holds
+    # them (the archive would carry half a gigabyte of shader tables twice).
+    bundled = apk / 'profiles'
+    bundled.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(profiles_zip, bundled / profiles_manifest['name'])
     if ref_tree:
         shutil.rmtree(ref_tree)   # staged for the cut (half a gigabyte of shader tables), not kept
 
