@@ -184,10 +184,20 @@ def install(apk, data, adb_exe, serial=None, replace_signer=False, romfs_at=None
         dev = adb.pick(); lock = adb.hold(paths.user_dir())   # one install per device at a time: released in the finally below
         model = adb.prop('ro.product.model')
         say(f'device: {model or dev} ({dev}), GPU {adb.gpu() or "unknown"}')
+        bc = adb.bc_textures()   # Adreno and Xclipse sample BC textures, Mali and PowerVR do not, None when the GPU is not named
+        env_rows = (data / 'env.txt').read_text(encoding='utf-8').split() if (data / 'env.txt').is_file() else []
         if 'bcn' in man.get('requires', []):   # the profile's requires: BC-compressed textures
-            bc = adb.bc_textures()
-            if bc is False: raise BuildError(f'{man["name"]} needs BC-compressed textures, which this device\'s GPU ({adb.gpu()}) cannot read')
+            if bc is False:   # Mali and PowerVR: the host decodes the BC textures on the CPU into uncompressed images, 2 to 8 times the guest's bytes, bounded by DM_VK_BC_MAX_MB
+                ram = adb.ram_bytes()
+                cap = next((r.split('=', 1)[1] for r in env_rows if r.startswith('DM_VK_BC_MAX_MB=')), '2048')
+                say(f'[RED] {man["name"]} wants BC-compressed textures, which this GPU ({adb.gpu()}) cannot read: they are decoded on the CPU into 2 to 8 times the bytes, '
+                    f'kept within {cap} MB (DM_VK_BC_MAX_MB in env.txt)')
+                if ram is not None and ram < 6 * 2**30: say(f'[RED] this device has {ram / 2**30:.1f} GB of RAM: the decoded textures may not fit beside the game (lower DM_VK_BC_MAX_MB, close other apps)')
             if bc is None: say(f'[RED] {man["name"]} needs BC-compressed textures; whether this GPU ({adb.gpu() or "unknown"}) reads them is not known')
+        # Mesa's Turnip is Adreno's driver: on another GPU it offers no device, and the app falls back to the device's own (gfx_vk_core.c vk_init)
+        if bc is False:
+            drv = next((r.split('=', 1)[1] for r in env_rows if r.startswith('DM_VK_DRIVER=')), '')
+            if 'freedreno' in drv or 'turnip' in drv.lower(): say(f'[RED] the pack names the Vulkan driver {drv}, which is built for Adreno, and this GPU is not one: the app falls back to the device\'s own driver')
         if sd:
             vol = adb.sd_volume()
             if not vol: raise BuildError('--romfs-at sd: no SD card (portable volume) is mounted on the device')

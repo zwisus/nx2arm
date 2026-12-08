@@ -5,7 +5,7 @@
 #   tested       <version> <device>: what the status was checked on
 #   package      the app's package name (default org.nx2a.t<title ID in lowercase>: a package name's parts start with a letter)
 #   orientation  landscape (default) | any
-#   requires     device features, separated by spaces: bcn (BC texture compression)
+#   requires     device features, separated by spaces: bcn (BC texture compression; a GPU that has none, Mali or PowerVR, runs with those textures decoded on the CPU: docs/MALI.md)
 #   graphics     the graphics API the game itself uses: vulkan | gl | nvn (empty when it is not known);
 #                gl means the game draws with OpenGL ES: the phone's own driver draws it, a Vulkan game needs the replay
 #   lan          1 when the game can be played over the local network with several devices (empty: not known)

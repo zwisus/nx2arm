@@ -101,6 +101,10 @@ class Adb:
         if any(v in g for v in ('mali', 'powervr', 'immortalis')): return False
         return None
 
+    def ram_bytes(self):   # the device's RAM in bytes (MemTotal, which the kernel's carve-outs are already out of), None when unknown
+        out = self.shell("grep -m1 '^MemTotal:' /proc/meminfo 2>/dev/null; true", check=False).split()
+        return int(out[1]) * 1024 if len(out) >= 2 and out[1].isdigit() else None
+
     def free_bytes(self, path='/sdcard'):   # free bytes on path's volume (its nearest folder that exists: a folder still to be made counts as its parent's), None when unknown
         out = self.shell(f'p={shlex.quote(path)}; while [ ! -e "$p" ]; do p=$(dirname "$p"); done; df -k "$p" | tail -1', check=False).split()
         return int(out[3]) * 1024 if len(out) >= 4 and out[3].isdigit() else None

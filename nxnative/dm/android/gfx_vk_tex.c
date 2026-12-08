@@ -93,6 +93,19 @@ static void bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32
                       dst, row * h * z, row, row * h)) die("[vk] invalid CPU BC decode layout");
 }
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) { bc_decode(f, src, pitch, w, h, z, dst); }
+// Whether a sampler may filter a format with linear interpolation. Mobile GPUs have none for some formats (Mali filters no 32-bit float), and a game's linear sampler over
+// one is undefined there: gfx_vk_exec_descriptors.inc tex_desc_for then binds the sampler's nearest twin, as it already does for integer views. Asked once per format
+int vk_fmt_linear(VkFormat f) {
+    enum { NF = 256 }; static int8_t c[NF];   // 1: filters, -1: does not (a format the replay binds is looked up once per texture a frame)
+    if ((unsigned)f < NF && __atomic_load_n(&c[f], __ATOMIC_ACQUIRE)) return c[f] > 0;
+    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, f, &fp);
+    int ok = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    if ((unsigned)f < NF) __atomic_store_n(&c[f], (int8_t)(ok ? 1 : -1), __ATOMIC_RELEASE);
+    return ok;
+}
+// The images decoded from BC textures: how many, their bytes, and how many were dropped for the budget (logged with the images' line in vk_tex_sweep). A device without BC
+// hardware (Mali and PowerVR: no textureCompressionBC) draws a Switch game only through them, at 2 to 8 times the guest's bytes in the GPU, so they are budgeted (bc_trim)
+static uint64_t g_bc_dec_bytes, g_bc_dec_n, g_bc_dec_live, g_bc_dec_dropped;
 static pthread_mutex_t g_fmt_mu = PTHREAD_MUTEX_INITIALIZER;
 const vkfmt_t *vk_fmt(int f) {
     if (f <= 0 || f >= 0x9D) return NULL;
@@ -291,6 +304,9 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
         VKRED_ONCE(11, "image memory allocation failed (%llu bytes)", (unsigned long long)req.size); vkDestroyImage(V.dev, im->img, NULL); free(im); return NULL; }
     VKCHK(vkBindImageMemory(V.dev, im->img, im->mem, moff));
     im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (f->dec) {   // (the bytes of a decoded BC image: against the budget bc_trim keeps, and in the per-frame line)
+        im->dec_bytes = req.size > 0xffffffffull ? 0xffffffffu : (uint32_t)req.size;
+        __atomic_add_fetch(&g_bc_dec_bytes, im->dec_bytes, __ATOMIC_RELAXED); __atomic_add_fetch(&g_bc_dec_n, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_bc_dec_live, 1, __ATOMIC_RELAXED); }
     return im;
 }
 void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
@@ -407,7 +423,42 @@ extern uint64_t g_tex_frame;   // presents so far, for the packaged textures' la
 enum { EVICT_KEEP = 60 };
 static uint64_t g_img_n, g_img_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
 static void img_drop(vkimg_t *im) { if (im->bc_draw) { vkimg_t *d = im->bc_draw; vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d); }
-    vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; alias_unlink(im); vk_tex_view_drop_all(im); if (im->full) vk_defer_free_view(im->full); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
+    vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0;
+    if (im->dec_bytes) { __atomic_sub_fetch(&g_bc_dec_bytes, im->dec_bytes, __ATOMIC_RELAXED); __atomic_sub_fetch(&g_bc_dec_live, 1, __ATOMIC_RELAXED); }
+    alias_unlink(im); vk_tex_view_drop_all(im); if (im->full) vk_defer_free_view(im->full); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
+// DM_VK_BC_MAX_MB: the bytes the images decoded from BC textures may take, 0 for no limit; without it, 2048 MB on a device that decodes BC (V.has_bc off), none on one that
+// samples it. Over the budget, the decoded images the GPU last drew more than TRIM_KEEP presents ago go, oldest first, and one used again is decoded again from the guest's
+// bytes, which its pool keeps (a packaged texture is re-read, not re-generated). A texture the GPU wrote is never dropped this way: its image holds that write alone. It is
+// not a cache of decoded texels but a bound on the memory a Mali or PowerVR device spends on a game whose textures are BC: 2 to 8 times their bytes, which on an 8 GB phone
+// is the difference between a game that runs and one Android ends
+static uint64_t bc_max(void) { static uint64_t v; static int done; if (!done) { const char *e = getenv("DM_VK_BC_MAX_MB");
+    v = e ? (uint64_t)strtoul(e, NULL, 10) << 20 : (V.has_bc ? 0 : (uint64_t)2048 << 20); done = 1; } return v; }
+typedef struct { uint64_t used, bytes; vkimg_t *im; nvn_hmap *h; uint8_t key[sizeof(akey)]; } bcv;
+static int bcv_cmp(const void *a, const void *b) { uint64_t x = ((const bcv *)a)->used, y = ((const bcv *)b)->used; return x < y ? -1 : x > y; }
+static void bc_trim(const vkimg_t *keep) {   // (g_img_mu held; keep: the image being made, whose use is not recorded yet)
+    uint64_t max = bc_max(); if (!max || __atomic_load_n(&g_bc_dec_bytes, __ATOMIC_RELAXED) <= max) return;
+    enum { TRIM_KEEP = 4 };   // images drawn in the last presents stay: dropping them would only have them decoded again this frame
+    bcv *v = NULL; size_t nv = 0, cap = 0; int stop = 0;
+    for (int m = 0; m < 2 && !stop; m++) {
+        nvn_hmap *h = m ? &g_by_serial : &g_by_key;
+        for (uint32_t i = 0; i < h->cap && !stop; i++) {
+            vkimg_t *im = h->vals[i];
+            if (!im || im == keep || !im->dec_bytes || im->gpu_w || im->bc_of || g_tex_frame - im->used < TRIM_KEEP) continue;
+            if (nv == cap) { cap = cap ? cap * 2 : 1024; bcv *w = realloc(v, cap * sizeof *v); if (!w) { stop = 1; break; } v = w; }   // (no memory for the list: nothing dropped)
+            bcv *e = &v[nv++]; e->used = im->used; e->bytes = im->dec_bytes; e->im = im; e->h = h; memset(e->key, 0, sizeof e->key);
+            memcpy(e->key, h->keys + (size_t)i * h->klen, h->klen < sizeof e->key ? h->klen : sizeof e->key);
+        }
+    }
+    if (nv) {
+        qsort(v, nv, sizeof *v, bcv_cmp);
+        uint64_t before = __atomic_load_n(&g_bc_dec_bytes, __ATOMIC_RELAXED), freed = 0; size_t i = 0;
+        for (; i < nv && before - freed > max; i++) { nvn_hm_del(v[i].h, v[i].key); freed += v[i].bytes; img_drop(v[i].im); }
+        __atomic_add_fetch(&g_bc_dec_dropped, freed, __ATOMIC_RELAXED);
+        static int said; if (!said++ || freed > (64u << 20)) VKLOG("BC textures decoded on the CPU: %.0f MB over the budget of %llu MB (DM_VK_BC_MAX_MB): %zu of %zu images dropped, %.0f MB back (%.0f MB so far)",
+            before / 1048576.0, (unsigned long long)(max >> 20), i, nv, freed / 1048576.0, __atomic_load_n(&g_bc_dec_dropped, __ATOMIC_RELAXED) / 1048576.0);
+    }
+    free(v);
+}
 static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     akey ks[64]; int n = 0;
     for (uint32_t i = 0; i < g_by_key.cap && n < 64; i++) {
@@ -441,6 +492,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         if (k.family) im->family_formats = texture_family_bit(t->d.format);
         im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size;
         if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+        if (im->dec_bytes) bc_trim(im);   // a device without BC: the decoded images' bytes stay within DM_VK_BC_MAX_MB
     }
     im->used = g_tex_frame;
     pthread_mutex_unlock(&g_img_mu);
@@ -516,6 +568,9 @@ void vk_tex_sweep(void) {
     free(v);
     static uint64_t total; total += idle + lru;
     if (g_tex_frame % 3000 == 0) VKLOG("images: %llu live, %.0f MB of textures, %llu evicted so far (a newer texture over their memory)", (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted);
+    { uint64_t live = __atomic_load_n(&g_bc_dec_live, __ATOMIC_RELAXED);
+      if (live && g_tex_frame % 3000 == 0) VKLOG("BC textures decoded on the CPU: %llu live, %.0f MB of %llu MB (DM_VK_BC_MAX_MB), %llu decoded so far, %.0f MB dropped", (unsigned long long)live,
+          __atomic_load_n(&g_bc_dec_bytes, __ATOMIC_RELAXED) / 1048576.0, (unsigned long long)(bc_max() >> 20), (unsigned long long)__atomic_load_n(&g_bc_dec_n, __ATOMIC_RELAXED), __atomic_load_n(&g_bc_dec_dropped, __ATOMIC_RELAXED) / 1048576.0); }
     if ((idle || lru) && (g_tex_frame % 3000 == 0 || lru)) VKLOG("packaged textures: %llu not drawn for %d presents and %llu least recently drawn released their write protection (%llu pages; %llu so far); %d protected runs",
                     (unsigned long long)idle, PKG_IDLE, (unsigned long long)lru, (unsigned long long)(nvn_dirty_released() - before), (unsigned long long)total, runs);
 }
@@ -756,6 +811,12 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
               static int n; if (n++ < 8) VKLOG("block-compressed image %ux%ux%u, %u levels (nvn format %#x), drawn into through views of format %#x: %s", im->w, im->h, im->d, im->levels, im->nvn_format, vw->format,
                                                d ? "its passes draw into a stand-in in blocks, filled from it before each and copied into it after (DM_VK_BC_DRAW)" : "the stand-in could not be made: drawn into itself"); }
           if (im->bc_draw) { im = im->bc_draw; im->bc_lv = lv0; im->bc_ly = ly0; im->bc_nly = nly; im->gpu_w = 1; if (img_out) *img_out = im; } } }
+    // The same pass on a GPU without BC textures: the image is decoded, so a view of its block size lands the game's block writes as texels of an uncompressed image.
+    // Nothing emulates that (the stand-in needs the image itself to be compressed), so the pass is named in the log
+    { const vkfmt_t *cf = vk_fmt(im->nvn_format);
+      if (as_attachment && vw && vw->set_format && cf && cf->dec && f->bpb && cf->bpb == f->bpb && !f->compressed) {
+          static int n; if (n++ < 8) VKLOG("[RED] a BC texture (%ux%ux%u, nvn format %#x) is drawn into through a view of format %#x: this GPU has no BC textures, its image is decoded, and the block writes land as texels (not emulated)",
+                                               im->w, im->h, im->d, im->nvn_format, vw->format); } }
     int target = vw && vw->set_target ? vw->target : im->target;
     VkImageViewType type = vtype_of(target);
     // what the shader declares wins over the object's target (a 2D render target sampled as an array, a cube face read as 2D)
@@ -918,9 +979,11 @@ static VkSampler make_sampler(const samp_par *p) {
         const float *b = p->border;
         if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1) ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
         else if (b[0] == 1 && b[1] == 1 && b[2] == 1 && b[3] == 1) ci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-        else if ((b[0] || b[1] || b[2] || b[3]) && V.has_custom_border) {
+        else if ((b[0] || b[1] || b[2] || b[3]) && V.has_border_nofmt) {
             ci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT; memcpy(cb.customBorderColor.float32, b, 16); cb.format = VK_FORMAT_UNDEFINED;
             cb.pNext = (void *)ci.pNext; ci.pNext = &cb;
+        } else if (b[0] || b[1] || b[2] || b[3]) {   // a device that takes a border colour only beside a format (Mali): the sampler has no view's format, so transparent black
+            static int n; if (n++ < 8) VKLOG("[RED] a sampler's border colour (%g %g %g %g) needs customBorderColorWithoutFormat, which this GPU lacks: transparent black used", b[0], b[1], b[2], b[3]);
         }
     }
     VkSampler s; VkResult sr = vkCreateSampler(V.dev, &ci, NULL, &s);

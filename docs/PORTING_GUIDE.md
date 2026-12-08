@@ -10,7 +10,7 @@ files in the repository, real-device evidence, English, Conventional Commits).
 
 | | |
 |---|---|
-| A phone | Android 8.0+ (API 26). The GPU must read BC-compressed textures: **Adreno** (Snapdragon) or **Xclipse** (Exynos 2200 and later). Mali and PowerVR do not. |
+| A phone | Android 8.0+ (API 26). **Adreno** (Snapdragon) and **Xclipse** (Exynos 2200 and later) read BC-compressed textures themselves. Mali and PowerVR do not: the app decodes those textures on the CPU, which takes 2 to 8 times the memory ([docs/MALI.md](MALI.md)). |
 | Space | About 1.5 GB for the app and its environment, plus your own game files and the packs they make. |
 | The game's own files | NSP, XCI, NSZ or XCZ, dumped from your own Switch. The tool never downloads them. |
 | Your own `prod.keys` | Dumped from your own Switch. The tool needs them to read the game files; they never leave your machine and never enter a pull request. |
@@ -141,7 +141,7 @@ When the game boots on the device:
    | `tested` | `<version> <device>`: the game's version and the device it was checked on |
    | `package` | the app's package name (default `org.nx2a.t<title ID in lowercase>`) |
    | `orientation` | `landscape` (default) or `any` |
-   | `requires` | the device features the game needs: `bcn` (BC texture compression) |
+   | `requires` | the device features the game needs: `bcn` (BC texture compression; a GPU without it runs with those textures decoded on the CPU, [docs/MALI.md](MALI.md)) |
    | `setting` | `<name>=<value>`: the host's defaults on first launch (`rumble`, `docked`, `fps`) |
    | `env` | `KEY=VALUE`: a host switch the game needs on Android |
    | `overlay` | `<tablet\|phone> <control> <x> <y>`: moves one on-screen control |

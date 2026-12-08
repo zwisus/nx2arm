@@ -72,8 +72,9 @@ The step-by-step guide, with the commands, the failure catalogue and what a fini
 
 What you need:
 
-- An Android 8.0+ phone whose GPU reads BC-compressed textures: **Adreno** (Snapdragon) or **Xclipse**
-  (Exynos 2200 and later). Mali and PowerVR do not.
+- An Android 8.0+ phone. **Adreno** (Snapdragon) and **Xclipse** (Exynos 2200 and later) read
+  BC-compressed textures themselves; Mali and PowerVR do not, and the app decodes those textures on the
+  CPU, which takes 2 to 8 times the memory ([docs/MALI.md](docs/MALI.md)).
 - About 1.5 GB free, plus the game's own files.
 - The game's own files and your own `prod.keys`, dumped from your own Switch. Keep them out of the
   repository (`.gamedump/<App>/` inside the checkout is git-ignored and is the convention here, or any

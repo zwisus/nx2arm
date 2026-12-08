@@ -274,6 +274,7 @@ DM_UI_LANG	str		app	start	front_android.c	overlay UI language: unset follows the
 DM_VK_ALPHA_TEST	bool	0	profile	start	gfx_vk_exec_draws.inc	1 = apply NVN's alpha test (SetAlphaTest / SetAlphaRef): fragments whose colour-0 alpha fails the comparison are discarded
 DM_VK_ASYNC_PIPE	bool	1	profile	live	gfx_vk_exec.c	0 = new pipelines are built on the replay thread, not in the background
 DM_VK_BC_DRAW	int	0	profile	start	gfx_vk_tex.c	BC texture stand-in mode for drivers without BC: 0 = off
+DM_VK_BC_MAX_MB	int		profile	start	gfx_vk_tex.c	the MB the images decoded from BC textures may take on a GPU without BC (Mali, PowerVR), 0 = no limit; unset: 2048 on such a GPU, none on one that samples BC. Over the budget, the decoded images the GPU drew more than 4 presents ago go, oldest first, and are decoded again when drawn (gfx_vk_tex.c bc_trim); an image the GPU wrote is never dropped this way
 DM_VK_BIND_DUMP	str		debug	start	gfx_vk_exec.c	writes the storage of the texture that binding of that pixel shader really resolved to (at most 8 files) to `$DM_ROOT/bind_<fs>_b<binding>_<w>x<h>_f<format>_s<serial>.bin` (the current folder when `DM_ROOT` is unset); slots alone are polluted by stale entries of earlier draws
 DM_VK_C2_FAST	bool	1	debug	live	gfx_vk_exec.c	c2 driver segments found by the hash of their slots instead of built and hashed for every draw whose bindings changed (drv_shared; docs/ARCHITECTURE.md, Descriptor cache hashing); 0 = built every time (A/B)
 DM_VK_CAPTURE	str		debug,ios	?	hle_vk.m	

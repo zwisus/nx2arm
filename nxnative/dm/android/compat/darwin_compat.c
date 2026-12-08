@@ -131,10 +131,19 @@ kern_return_t mach_vm_remap(task_t target, mach_vm_address_t *addr, mach_vm_size
 // ---------------- thread and task information ----------------
 static clockid_t thread_cpu_clock(pid_t tid) { return (clockid_t)((~(unsigned)tid << 3) | 6); }   // the kernel's per-thread CPU clock (CPUCLOCK_SCHED of that thread)
 static char thread_state_char(pid_t tid) {
+    // Cached for a millisecond: the guest's preemption path asks for a thread's kernel state on every SVC that wakes one (hle_thread.c thr_running), and reading
+    // /proc/self/task/<tid>/stat each time cost 5.7% of the process's CPU in Blasphemous 2 on a Mali phone (DM_VK_PROF, 2026-11-10). A state a millisecond old only
+    // makes that path yield to a thread that has just slept: benign. The cache is the calling thread's own, so no lock
+    static __thread struct { pid_t tid; uint64_t at; char st; } c[8];
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t t = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+    unsigned k = (unsigned)tid & 7;
+    if (c[k].tid == tid && t - c[k].at < 1000000ull) return c[k].st;
     char p[64], b[512]; snprintf(p, sizeof p, "/proc/self/task/%d/stat", tid);
-    int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return '?';
-    ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return '?'; b[n] = 0;
-    char *e = strrchr(b, ')'); return e && e[1] && e[2] ? e[2] : '?';
+    char st = '?';
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n > 0) { b[n] = 0; char *e = strrchr(b, ')'); if (e && e[1] && e[2]) st = e[2]; } }
+    c[k].tid = tid; c[k].at = t; c[k].st = st; return st;
 }
 kern_return_t thread_info(thread_act_t t, thread_flavor_t flavor, thread_info_t out, mach_msg_type_number_t *count) {
     (void)count; struct timespec ts;

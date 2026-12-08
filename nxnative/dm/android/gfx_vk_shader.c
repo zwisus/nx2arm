@@ -372,6 +372,18 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
         s->dyn[i] = (uint8_t)dyn; s->ndyn += dyn;
         lb[nl++] = (VkDescriptorSetLayoutBinding){b->binding, dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : desc_type(b->desc), b->count ? b->count : 32, stage_flag(stage), NULL};
     }
+    // A stage's bindings against the device's limits: a GPU that allows 16 samplers and 16 sampled images a stage (older Mali) refuses the pipelines of a shader that
+    // binds more, with an error that names neither the shader nor the count. Adreno allows 64 and more, so a profile brought up there can pass here only on a tighter device
+    { uint32_t ns = 0, ni = 0, nsi = 0;
+      for (uint32_t i = 0; i < nl; i++) switch (lb[i].descriptorType) {
+      case VK_DESCRIPTOR_TYPE_SAMPLER: ns += lb[i].descriptorCount; break;
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: ns += lb[i].descriptorCount; ni += lb[i].descriptorCount; break;
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: ni += lb[i].descriptorCount; break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: nsi += lb[i].descriptorCount; break;
+      default: break; }
+      if (ns > V.props.limits.maxPerStageDescriptorSamplers || ni > V.props.limits.maxPerStageDescriptorSampledImages || nsi > V.props.limits.maxPerStageDescriptorStorageImages)
+          VKLOG("[RED] shader %016llx (stage %d) binds %u samplers, %u sampled images and %u storage images; this GPU allows %u, %u and %u a stage: its pipelines are expected to fail (a shader the device cannot bind, not a driver bug)",
+                (unsigned long long)key, stage, ns, ni, nsi, V.props.limits.maxPerStageDescriptorSamplers, V.props.limits.maxPerStageDescriptorSampledImages, V.props.limits.maxPerStageDescriptorStorageImages); }
     s->dsl = shader_layout(lb, nl);
     nvn_hm_put(&g_shaders, &hk, s);
     pthread_mutex_unlock(&g_sh_mu);

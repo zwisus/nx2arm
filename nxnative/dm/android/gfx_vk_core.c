@@ -13,6 +13,8 @@
 #include <android/hardware_buffer.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <math.h>
@@ -236,6 +238,11 @@ void vk_init(void) {
       VKLOG("GPU %s (vendor %#x, device %#x), Vulkan %u.%u.%u, driver %u.%u.%u (%#x)", V.props.deviceName, V.props.vendorID, V.props.deviceID, VK_API_VERSION_MAJOR(V.props.apiVersion),
             VK_API_VERSION_MINOR(V.props.apiVersion), VK_API_VERSION_PATCH(V.props.apiVersion), d >> 22, d >> 12 & 0x3ff, d & 0xfff, d); }
     vk_quirks_init(V.pd, &V.props);   // the driver and its quirk table (gfx_vk_quirks.c), before anything that depends on them
+    // What a stage may bind: a profile brought up on Adreno (64 samplers and more a stage) meets a tighter device on older Mali (16), where a shader's layout is refused
+    // with an error that names neither the shader nor the count; gfx_vk_shader.c names them
+    VKLOG("a stage may bind %u samplers, %u sampled images and %u storage images (%u, %u a set); 2D images up to %u, %u allocations", V.props.limits.maxPerStageDescriptorSamplers,
+          V.props.limits.maxPerStageDescriptorSampledImages, V.props.limits.maxPerStageDescriptorStorageImages, V.props.limits.maxDescriptorSetSamplers,
+          V.props.limits.maxDescriptorSetSampledImages, V.props.limits.maxImageDimension2D, V.props.limits.maxMemoryAllocationCount);
     driver_row();
     uint32_t qn = 0; vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &qn, NULL);
     VkQueueFamilyProperties qp[16]; if (qn > 16) qn = 16; vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &qn, qp);
@@ -327,6 +334,8 @@ void vk_init(void) {
     int robust = 0; { const char *e = getenv("DM_VK_ROBUST"); robust = e ? atoi(e) : 0; }   // DM_VK_ROBUST (start-up, A/B): 1 robust buffer access, 2 also robust image access and robustness2's
     if (robust < 2) { fr2.robustBufferAccess2 = 0; fr2.robustImageAccess2 = 0; }   // nullDescriptor only: unbound slots read 0 without a dummy
     V.has_custom_border = fcb.customBorderColors && has_ext(ex, ne, "VK_EXT_custom_border_color");
+    V.has_border_nofmt = V.has_custom_border && fcb.customBorderColorWithoutFormat;
+    if (V.has_custom_border && !V.has_border_nofmt) VKLOG("custom border colours only beside a format (no customBorderColorWithoutFormat): a sampler with one falls back to transparent black");
     V.has_robust2 = fr2.nullDescriptor && has_ext(ex, ne, "VK_EXT_robustness2");
     V.has_depth_clip_ctl = fdc.depthClipControl && has_ext(ex, ne, "VK_EXT_depth_clip_control");
     V.has_dtiming = has_ext(ex, ne, "VK_GOOGLE_display_timing");   // frame pacing on the display (gfx_vk_present.c pace_*)
@@ -461,7 +470,9 @@ static int recv_fds(int sock, int *fds, int max) {
     return n;
 }
 // Extract the mappable dma-buf fd from an AHardwareBuffer's native handle. Adreno sends 1 fd; MediaTek gralloc_extra sends 3 (metadata at 0, dma-buf at 1).
-static int ahb_fd(AHardwareBuffer *ahb, int *why) {
+// size: the bytes the caller is about to map. A handle can carry more than the buffer (a fence, a gralloc side channel), so a fd is taken only if it maps that much:
+// one that maps a page and no more would leave the pool's own mapping to fail, and the pool would fall back to copied memory without saying which fd was wrong
+static int ahb_fd(AHardwareBuffer *ahb, uint64_t size, int *why) {
     int sv[2], fds[16], nfd = -1;
     if (why) *why = 4;   // the caller's diagnostic stage: 2 socketpair, 3 the handle never arrived, 4 nothing usable came back
     if (!ahb || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { if (why) *why = 2; return -1; }
@@ -475,9 +486,10 @@ static int ahb_fd(AHardwareBuffer *ahb, int *why) {
     } else {
         int first = -1;   // a dma-buf names itself: prefer it to another mappable fd (an ashmem region also maps read-write on some grallocs)
         for (int i = 0; i < nfd; i++) {
-            void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
-            if (p == MAP_FAILED) continue;
-            munmap(p, 4096);
+            errno = 0;
+            void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
+            if (p == MAP_FAILED) { static int said; if (said++ < 8) VKLOG("[RED] hardware buffer handle (%d fds): fd %d does not map %llu bytes: %s", nfd, i, (unsigned long long)size, strerror(errno)); continue; }
+            munmap(p, size);
             if (first < 0) first = i;
             char link[64], tgt[128] = "";
             snprintf(link, sizeof link, "/proc/self/fd/%d", fds[i]);
@@ -485,6 +497,7 @@ static int ahb_fd(AHardwareBuffer *ahb, int *why) {
             if (r > 0) { tgt[r] = 0; if (strstr(tgt, "dmabuf") || strstr(tgt, "gralloc")) { pick = i; break; } }
         }
         if (pick < 0) pick = first;
+        if (pick < 0) { static int said; if (!said++) VKLOG("[RED] hardware buffer handle (%d fds): none of them maps %llu bytes", nfd, (unsigned long long)size); }
     }
     if (pick >= 0) {
         static int said;
@@ -608,7 +621,7 @@ static slab_t *slab_new(int c) {   // a slab of class c, allocated and imported 
     s->slot_bytes = sb; s->nslot = s->nfree = n; s->fd = -1;
     AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB, zc_cpu_usage() | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
     if (AHardwareBuffer_allocate(&d, &s->ahb)) { free(s); return NULL; }
-    s->fd = ahb_fd(s->ahb, NULL);
+    s->fd = ahb_fd(s->ahb, size, NULL);
     s->map = s->fd >= 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0) : MAP_FAILED;
     VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
@@ -697,6 +710,12 @@ static void copy_guest(uint8_t *dst, const uint8_t *src, uint64_t n) {
 // Pages that were a hardware buffer's put back on anonymous memory with their contents, before the buffer is dropped (a lazy pool's swap that failed part way, or an import
 // that failed after the copy): left on the dropped buffer, they would stay pinned and, on a Retroid Pocket 5, uncached for the CPU while the game goes on using the memory
 static void copy_back(uint8_t *mem, uint64_t size) {   // no game write under it: a pool being made, or one the game has removed
+    uint8_t *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tmp != MAP_FAILED) {   // one copy: anonymous pages filled from the buffer's, then moved over the range (the way below copies twice)
+        copy_guest(tmp, mem, size);   // (a fresh mapping reads zero where a page is left out)
+        if (mremap(tmp, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, mem) == mem) return;
+        mmap(mem, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); memcpy(mem, tmp, size); munmap(tmp, size); return;
+    }
     uint8_t *save = calloc(size, 1); if (save) copy_guest(save, mem, size);   // (calloc: a page left out reads zero back)
     mmap(mem, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (save) { memcpy(mem, save, size); free(save); }
@@ -775,7 +794,7 @@ static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size, int lazy, co
     AHardwareBuffer *ahb = reuse ? re.ahb : NULL; int ar = reuse ? 0 : AHardwareBuffer_allocate(&d, &ahb);
     if (ar) { mem_diag_zc(1, "AHardwareBuffer_allocate", size, "return", ar); return -1; }
 #define ZC_DROP() do { if (reuse) zcf_free_now(&re); else AHardwareBuffer_release(ahb); } while (0)
-    int why = 4; int fd = ahb_fd(ahb, &why);
+    int why = 4; int fd = ahb_fd(ahb, size, &why);
     if (fd < 0) {   // the stage says which step of ahb_fd it was, and the name says the same: 2 socketpair, 3 the handle never arrived, 4 nothing usable came back
         static const char *const stage_name[] = {"ahb_fd", "ahb_fd", "socketpair", "AHardwareBuffer_sendHandleToUnixSocket", "recv_fds"};
         mem_diag_zc(why, why >= 0 && why < 5 ? stage_name[why] : "ahb_fd", size, "return", fd); ZC_DROP(); return -1; }
@@ -823,7 +842,7 @@ static int pool_fd(const vkpool_t *p, int *own) {
     *own = 0;
     if (!p->zero_copy) return -1;
     if (p->slab) return ((slab_t *)p->slab)->fd;
-    int fd = ahb_fd(p->ahb, NULL);
+    int fd = ahb_fd(p->ahb, p->hi - p->lo, NULL);
     if (fd < 0) return -1;
     *own = 1; return fd;
 }
@@ -945,7 +964,7 @@ static int zc_uncached(void) {
     enum { N = 1 << 20 }; v = 0;
     AHardwareBuffer_Desc d = {N, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB, zc_cpu_usage() | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
     AHardwareBuffer *ahb = NULL; if (AHardwareBuffer_allocate(&d, &ahb)) return v;
-    int fd = ahb_fd(ahb, NULL);
+    int fd = ahb_fd(ahb, N, NULL);
     uint8_t *a = fd >= 0 ? mmap(NULL, N, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED, *m = malloc(N);
     if (fd >= 0) close(fd);
     if (a != MAP_FAILED && m) {
@@ -1262,10 +1281,31 @@ void vk_pools_sync(VkCommandBuffer cb) { extern int g_prof_on; extern uint64_t g
     int diag = mem_diag_on(); uint64_t t = diag ? mem_diag_ns() : 0, bytes = diag ? g_sync_bytes : 0;
     vk_pools_sync_(cb); if (diag) mem_diag_note(1, t, g_sync_bytes - bytes);
     if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[2] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } }
-static void dc_cvac_range(const void *addr, size_t len) {
+// CPU cache maintenance for the pools the CPU and the GPU share (a zero-copy pool is the game's own memory mapped as the GPU's, pool_zero_copy): a write the CPU makes stays
+// in its caches until something cleans them. On the Switch the game does that itself (nn::os::FlushDataCache, whose DC instructions we keep); a driver that maps the dma-buf
+// cacheable on a host that does not do it for us leaves the GPU reading stale bytes, which shows as geometry stretched across the frame. Cleaning alone leaves the line
+// valid in the cache, so a GPU write the CPU reads back afterwards is not seen either: civac does both. The probe keeps a device where EL0 may not run cache maintenance
+// (SCTLR_EL1.UCI clear) from being ended by a SIGILL
 #if defined(__aarch64__)
+static sigjmp_buf g_dc_jmp; static volatile sig_atomic_t g_dc_fault;
+static void dc_sigill(int sig) { (void)sig; g_dc_fault = 1; siglongjmp(g_dc_jmp, 1); }
+static int dc_ok(void) {
+    static int ok = -1; if (ok >= 0) return ok;
+    struct sigaction sa, old; memset(&sa, 0, sizeof sa); sa.sa_handler = dc_sigill; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, &old);
+    static char probe[64] __attribute__((aligned(64)));
+    if (!sigsetjmp(g_dc_jmp, 1)) { __asm__ __volatile__("dc civac, %0" :: "r"(probe) : "memory"); __asm__ __volatile__("dsb sy" ::: "memory"); ok = 1; }
+    else ok = 0;
+    sigaction(SIGILL, &old, NULL);
+    if (ok) VKLOG("CPU cache maintenance (dc civac) available: the pool pages the CPU wrote are cleaned before each submission");
+    else VKLOG("[RED] CPU cache maintenance (dc civac) not permitted at EL0: the GPU may read stale pool bytes");
+    return ok;
+}
+#endif
+static void dc_civac_range(const void *addr, size_t len) {
+#if defined(__aarch64__)
+    if (!len || !dc_ok()) return;
     uintptr_t a = (uintptr_t)addr & ~(uintptr_t)63, e = ((uintptr_t)addr + len + 63) & ~(uintptr_t)63;
-    for (; a < e; a += 64) __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+    for (; a < e; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
     __asm__ volatile("dsb ish" ::: "memory");
 #else
     (void)addr; (void)len;
@@ -1293,7 +1333,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             if (diag) { int reason = !p->synced ? 0 : 1; reason_count[reason]++; reason_bytes[reason] += size; }
             if (p->span) SYNC_MEASURE(1, size, nvn_dirty_protect(lo, size));
             if (zc) {
-                SYNC_MEASURE(2, size, dc_cvac_range(lo, size));
+                SYNC_MEASURE(2, size, dc_civac_range(lo, size));
             } else {
                 SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size)); SYNC_MEASURE(3, size, memcpy(p->baseline, p->shadow, size)); pool_cache_sync(p, 0, 0, size);
             }
@@ -1308,7 +1348,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             if (!nvn_dirty_since_span(p->span, lo + off, n, p->stamp0)) continue;
             SYNC_MEASURE(1, n, nvn_dirty_protect(lo + off, n));
             if (zc) {
-                SYNC_MEASURE(2, n, dc_cvac_range(lo + off, n));
+                SYNC_MEASURE(2, n, dc_civac_range(lo + off, n));
             } else {
                 SYNC_MEASURE(2, n, memcpy(p->shadow + off, lo + off, n));
                 if (p->baseline_complete) SYNC_MEASURE(3, n, memcpy(p->baseline + off, p->shadow + off, n));
