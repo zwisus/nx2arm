@@ -1539,10 +1539,9 @@ def ue_legacy_shaders(path, rel, names, out):
             o, n = dec[1][name]; dec[0].seek(o); d = dec[0].read(n)
             if len(d) != n or n != pk.files[name]['raw']: red(f'/{rel}#{name}: the file decoded on the device is cut short ({len(d)} of {pk.files[name]["raw"]} bytes)')
         else: d = pk.read(name, decode=oodle)
-        # Version 4 labels follow the platform's separators (OCTOPATH TRAVELER's tables were written on Windows); DRAGON QUEST XI S's were written on the Mac, so its paks decoded on the
-        # Android device (dec) keep forward slashes when the porter runs on Windows
-        normpath = os.path.normpath if pk.version == 4 and dec is None else posixpath.normpath
-        label = re.sub(r"^(\.\./)+", "", normpath(pk.mount + name))
+        # Labels in the registered shader tables use posix separators on every platform: every game with path-based shader_groups (#Engine/=engine, #Kingship/=game) has a forward-slash table.
+        # os.path.normpath used to turn ../../../Engine/... into ..\..\..\Engine\... on Windows, which matched no group rule and differed from the table, stopping a Windows port of such a game.
+        label = re.sub(r"^(\.\./)+", "", posixpath.normpath(pk.mount + name))
         if pk.version == 8 and name.endswith('.ushaderbytecode'):
             # A version 8 pak holds a version 1 shader library (UE 4.22): the library says so, and a file that does not is a red line, not a traceback out of a forked child
             try: out.extend(ue_shaders(d, f'/{rel}#{label}', version=1))
