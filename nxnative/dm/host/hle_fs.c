@@ -191,6 +191,7 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
     pthread_mutex_unlock(&g_lock);
     if (txn_err) front_save_failed(txn_err);
     if (!strncmp(dir, "@nx2c@", 6)) {   // a packed mount: the directory is a token, not a real path
+        pf_once();   // the first packed mount (rom) reaches here before any pf_* path has initialized the volume
         if (pf_active()) { LOG("fs mount %s: → single-file data pack %s", name, getenv("DM_PACKVOL")); return RES_OK; }
         LOG("[RED] fs mount %s: packed but DM_PACKVOL is not set or invalid", name); return RES_PATH_NOT_FOUND;
     }
