@@ -37,7 +37,10 @@ static int hp_to_container(const char *hp, char *out, size_t n) {
     if (!hp || strncmp(hp, PF_TOKEN, ntok)) return 0;
     const char *p = hp + ntok;
     while (*p == '/') p++;
-    if (snprintf(out, n, "%s", p) >= (int)n) return -1;
+    size_t len = strlen(p);
+    while (len && p[len - 1] == '/') len--;   // the index stores "RomFS", not "RomFS/" -- opendir passes a trailing slash
+    if (len >= n) return -1;
+    memcpy(out, p, len); out[len] = 0;
     return 1;
 }
 
