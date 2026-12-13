@@ -16,17 +16,24 @@
 
 ## 0. 一句话版本
 
+下面对**任何已收录 profile 的游戏**都一样；`<...>` 是占位符，按你自己的路径和游戏替换。
+`--app-name` 可省略（用游戏自己的名字）；`-l zh-Hans` 表示简体中文，也可省略或换成别的代码。
+
 ```bash
 # 常规目录数据包
-python -m porter inspect  "<游戏文件夹>" -k "F:/Keys-22.1.0/prod.keys"
-python -m porter port     "<游戏文件夹>" -k "F:/Keys-22.1.0/prod.keys" \
-      --firmware "F:/Firmware.22.1.0" --app-name "八方旅人" -o "<输出文件夹>" --progress lines
-python -m porter install  "<输出文件夹>/OctopathTraveler-data" --device 192.168.0.4:5555
+python -m porter inspect  "<游戏文件夹>" -k "<你的 prod.keys>"
+python -m porter port     "<游戏文件夹>" -k "<你的 prod.keys>" \
+      --firmware "<你的固件目录>" -o "<输出文件夹>" -l zh-Hans --progress lines
+python -m porter install  "<输出文件夹>/<游戏>-data" --device "<你的设备IP:5555>"
 
 # 想要单文件数据包：在 port 之后、install 之前多一步
-python -m porter pack     "<输出文件夹>/OctopathTraveler-data"
-python -m porter install  "<输出文件夹>/OctopathTraveler-data" --single-file --device 192.168.0.4:5555
+python -m porter pack     "<输出文件夹>/<游戏>-data"
+python -m porter install  "<输出文件夹>/<游戏>-data" --single-file --device "<你的设备IP:5555>"
 ```
+
+本文下面用《八方旅人》和本机路径（`E:/Downloads/八方旅人`、`F:/Keys-22.1.0`、
+`192.168.0.4:5555`）作**贯穿示例**，只为照着敲方便；换成你自己的游戏、keys、固件和设备即可，
+没有任何代码只为这一款游戏写死。
 
 ---
 
@@ -216,8 +223,11 @@ python -m porter devices          # 必须能看到 192.168.0.4:5555
 ```
 
 连上后重跑 `port`。设备端解码中断（内存不足 / App 被杀）不用从头来：Unreal 已解的流写在
-`<build>/<version>/ue_streams/`，重跑会续。**八方旅人 1 的 shader 是 profile 里预翻译好的
-（5,434 个全翻译），打包本身不需要设备解码**；但装到设备后第一次进游戏仍建议连着 adb 看日志。
+`<build>/<version>/ue_streams/`，重跑会续。
+
+如果某款游戏的 shader 已在 profile 里预翻译好（其 `shader_map.tsv` / `shader_facts.tsv`
+等表齐全，日志显示 "shader split … reused"），那它打包时不需要设备解码；这只取决于该
+profile 是否齐全，与具体是哪款游戏无关。装到设备后第一次进游戏，建议连着 adb 看日志。
 
 ---
 
