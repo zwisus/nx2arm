@@ -59,7 +59,7 @@ int pf_open(const char *hp, int readonly, uint32_t *out_fd, int *err) {
     *out_fd = PF_FD_BIT | idx; return 1;
 }
 
-int pf_pread(uint32_t fd, void *buf, uint64_t off, size_t n, ssize_t *got, int *err) {
+int pf_pread(uint32_t fd, void *buf, size_t n, uint64_t off, ssize_t *got, int *err) {
     if (!PF_ISFD(fd)) return 0;
     ssize_t r = pv_pread(g_vol, fd & ~PF_FD_BIT, buf, n, (off_t)off);
     if (r < 0) *err = errno;

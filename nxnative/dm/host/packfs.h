@@ -17,7 +17,7 @@ int  pf_active(void);
 // File/stat/path helpers. Each returns 0 = "not mine, use the real syscall",
 // 1 = handled (*err holds errno on failure).
 int  pf_open(const char *hp, int readonly, uint32_t *out_fd, int *err);
-int  pf_pread(uint32_t fd, void *buf, uint64_t off, size_t n, ssize_t *got, int *err);
+int  pf_pread(uint32_t fd, void *buf, size_t n, uint64_t off, ssize_t *got, int *err);
 int  pf_fstat(uint32_t fd, struct stat *st, int *err);
 void pf_close(uint32_t fd);
 int  pf_stat(const char *hp, struct stat *st, int *err);

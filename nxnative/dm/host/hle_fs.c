@@ -760,7 +760,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
 #endif
     if (PF_ISFD(h)) {   // single-file data pack: read through the container
         ssize_t rgot = 0; int perr = 0;
-        if (pf_pread((uint32_t)h, (uint8_t *)buf + got, (uint64_t)(sz - got), (uint64_t)off, &rgot, &perr) && perr) { errno = perr; return err_res("pack pread", "fd"); }
+        if (pf_pread((uint32_t)h, (uint8_t *)buf + got, sz - got, (uint64_t)off, &rgot, &perr) && perr) { errno = perr; return err_res("pack pread", "fd"); }
         if (rgot > 0) got += (size_t)rgot;
         *out = got; return RES_OK;
     }
