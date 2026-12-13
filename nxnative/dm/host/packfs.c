@@ -44,6 +44,18 @@ static int hp_to_container(const char *hp, char *out, size_t n) {
     return 1;
 }
 
+// pv_children() only stores at most cap entries but reports the full count in
+// *need. Callers must allocate for the full count; a fixed 2048-element stack
+// array overflows on RomFS folders with tens of thousands of loose files.
+static pv_child *all_children(const char *dir, int *need) {
+    if (pv_children(g_vol, dir, NULL, 0, need) < 0) return NULL;
+    if (*need <= 0) return NULL;
+    pv_child *kids = calloc((size_t)*need, sizeof *kids);
+    if (!kids) return NULL;
+    if (pv_children(g_vol, dir, kids, *need, need) < 0) { free(kids); return NULL; }
+    return kids;
+}
+
 int pf_stat(const char *hp, struct stat *st, int *err) {
     char rel[1024]; int k = hp_to_container(hp, rel, sizeof rel);
     if (k <= 0) return 0;
@@ -111,8 +123,9 @@ int pf_snapshot(const char *hp, void *out, int cap) {
     char dir[1024];
     if (e->name_len + 1 > sizeof dir) return -1;
     memcpy(dir, e->name, e->name_len); dir[e->name_len] = 0;
-    pv_child kids[2048]; int need = 0;
-    pv_children(g_vol, dir, kids, 2048, &need);
+    int need = 0;
+    pv_child *kids = all_children(dir, &need);
+    if (!kids && need > 0) return -1;
     const size_t per = 0x310; int n = 0;
     for (int i = 0; i < need && n < cap; i++) {
         uint8_t *o = (uint8_t *)out + (size_t)n * per;
@@ -122,12 +135,13 @@ int pf_snapshot(const char *hp, void *out, int cap) {
         o[0x304] = kids[i].type ? 1 : 0;        // type: ENT_FILE=1 / ENT_DIR=0
         int64_t sz = 0;
         if (kids[i].type) {                     // a file: look up its size by full path
-            char full[1200]; int q = snprintf(full, sizeof full, "%s/%.*s", dir, (int)kids[i].len, kids[i].name);
+            char full[2048]; int q = snprintf(full, sizeof full, "%s/%.*s", dir, (int)kids[i].len, kids[i].name);
             if (q > 0 && q < (int)sizeof full) { const pv_ent *f = pv_lookup(g_vol, full); if (f) sz = (int64_t)(f->flags & 1 ? f->raw_size : f->size); }
         }
         memcpy(o + 0x308, &sz, 8);              // size at offset 0x308
         n++;
     }
+    free(kids);
     return n;
 }
 
@@ -137,8 +151,9 @@ int pf_children(uint32_t dir_idx, void *buf, size_t cap) {
     char rel[1024];
     if (e->name_len + 1 > sizeof rel) return -1;
     memcpy(rel, e->name, e->name_len); rel[e->name_len] = 0;
-    pv_child kids[2048]; int need = 0;
-    pv_children(g_vol, rel, kids, 2048, &need);
+    int need = 0;
+    pv_child *kids = all_children(rel, &need);
+    if (!kids && need > 0) return -1;
     const size_t per = 0x310, max = cap / per; size_t n = 0;
     for (int i = 0; i < need && n < max; i++) {
         uint8_t *o = (uint8_t *)buf + n * per;
@@ -148,5 +163,6 @@ int pf_children(uint32_t dir_idx, void *buf, size_t cap) {
         o[0x304] = kids[i].type ? 1 : 0;        // DirectoryEntry.type offset
         n++;
     }
+    free(kids);
     return (int)n;
 }

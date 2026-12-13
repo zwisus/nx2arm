@@ -163,8 +163,10 @@ int pv_children(const pv_vol *v, const char *dir, pv_child *out, int cap, int *n
         if (!cl) continue;
         int type = (e->type == PV_DIR && e->name_len == pl + cl) ? PV_DIR :
                    (slash ? PV_DIR : PV_FILE);
-        // de-duplicate: a stored dir entry and its first file share a prefix
-        if (n) {
+        // de-duplicate: a stored dir entry and its first file share a prefix.
+        // With out == NULL this call is only counting entries (cap == 0), so
+        // there is no array to inspect for duplicates.
+        if (n && out) {
             int dup = 0;
             for (int j = 0; j < n; j++)
                 if (out[j].len == cl && !memcmp(out[j].name, rest, cl)) { dup = 1; break; }
