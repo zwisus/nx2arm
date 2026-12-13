@@ -224,6 +224,8 @@ The PC tool is released upstream, by nx2android; this repository's releases hold
 
    A computer is not needed at all: the app ports the game itself, see route one.
 
+   This branch adds a Chinese PC-packaging guide: [docs/PC_PACKAGING_ZH.md](docs/PC_PACKAGING_ZH.md) — data packs under `/sdcard/nsgame/<package>/`, connecting an adb device for games that decode on-device, and the single-file `data.nx2c` pack.
+
 ### Common switches
 
 - **A game played by touch**: tick **Touch game** on the Builds tab (phone) or the Port tab (PC, `--touch`). The on-screen gamepad then starts hidden and every touch but one on the menu button goes to the game; the pause menu shows the gamepad again.
@@ -245,7 +247,7 @@ The PC tool is released upstream, by nx2android; this repository's releases hold
 
 An import replaces the save the game has, so the app asks before it does it: the package's name, and the fact that the progress it replaces cannot be brought back. A package carrying another game's title ID is refused, and the unpacked size is capped. Uninstalling the app deletes its saves: copy them out first.
 
-**On a computer** (the desktop tool's **Saves** tab): the saves travel between the device and the PC over adb. An export is a folder in `Android/data/<package>/files/saves/` on the device, the save's files as a console's save tools copy them, so a save from a console imports the same way.
+**On a computer** (the desktop tool's **Saves** tab): the saves travel between the device and the PC over adb. An export is a folder in `/sdcard/nsgame/<package>/saves/` on the device, the save's files as a console's save tools copy them, so a save from a console imports the same way.
 
 ## For developers
 

@@ -46,7 +46,7 @@ def romfs_target(arg, files=None):
     if files and d == f'{files}/{datapack.ROMFS}': return None
     if files and (d + '/').startswith(files + '/'): raise BuildError(f'--romfs-at {d}: the app\'s files folder is the installer\'s own; --romfs-at app keeps the RomFS there')
     if not d.startswith(('/sdcard/', '/storage/')): raise BuildError(f'--romfs-at {d}: the app can read only shared storage, /sdcard/… or /storage/… (an SD card: /storage/<its id>/…)')
-    own = files and card_folder(d, files.split('/')[-2])   # the app's own folder on the SD card (--romfs-at sd): Android removes it with the app
+    own = files and card_folder(d, files.rsplit('/', 1)[-1])   # the app's own folder on the SD card (--romfs-at sd): Android removes it with the app
     if not own and re.search(r'/Android/(data|obb)(/|$)', d, re.I):   # FUSE keeps every app out of the others' Android/data and Android/obb, All files access or not
         raise BuildError(f'--romfs-at {d}: Android lets no app read a folder under another app\'s Android/data or Android/obb, even with All files access: '
                          'move the game\'s files elsewhere (/sdcard/Games/…), or keep them in this app\'s files folder with --romfs-at app')
@@ -118,7 +118,7 @@ def sibling_parts(adb, man, files):
     want = man.get('parts') or {}
     if not want: return {}
     out = {}
-    lst = adb.shell('ls -d /sdcard/Android/data/*/files/nx2a-data.json 2>/dev/null; true', check=False)
+    lst = adb.shell(f'ls -d {datapack.SHARED}/*/{datapack.MANIFEST} /sdcard/Android/data/*/files/{datapack.MANIFEST} 2>/dev/null; true', check=False)
     for path in lst.split():
         folder = path.rsplit('/', 1)[0]
         if folder == files: continue
@@ -243,24 +243,23 @@ def install(apk, data, adb_exe, serial=None, replace_signer=False, romfs_at=None
                 elif (tfree := adb.free_bytes(target)) is not None and push > tfree: raise BuildError(f'{target}\'s volume has {tfree / 2**30:.1f} GB free; the RomFS needs {push / 2**30:.1f} GB more')
         else: need = man['bytes'] - sum(have.values())
         if free is not None and need > free: raise BuildError(f'the device has {free / 2**30:.1f} GB free; the game needs {need / 2**30:.1f} GB more')
-        if target and not replace_signer and adb.installed(man['package']):   # an update: the grant (the app's uid's, which the update keeps) before the APK goes in
+        # The pack lives in the shared folder (/sdcard/nsgame/<package>, datapack.files_folder), outside the app's own external directory, so every Android 11+ app needs All files
+        # access to read it: the grant is no longer only --romfs-at's. An update keeps the app's uid and with it the grant, so that one is asked for before the APK goes in.
+        if not replace_signer and adb.installed(man['package']):
             PROG.set(step='granting the app All files access')
             ok, state = adb.storage_access(man['package'], grant=True)
             if not ok and adb.requests_permission(man['package'], ACCESS if adb.sdk() >= 30 else 'android.permission.READ_EXTERNAL_STORAGE'):
-                raise BuildError(f'the app needs All files access to read {target}, and the device did not grant it over adb ({state}): allow it on the device '
+                raise BuildError(f'the app needs All files access to read {files}, and the device did not grant it over adb ({state}): allow it on the device '
                                  f'({ACCESS_HOW.format(name=man["name"])}), then install again')
         PROG.set(step=f'installing {apk.name}')
         adb.install(apk, man['package'], replace_signer=replace_signer)
-        PROG.set(step='letting the app create its files folder')
-        if adb.prepare_app_files(man['package']): say('started the app once so Android made its files folder (it stops at once without its data)')
-        if target:   # after the install too: a new package, one --replace-signer made again, or an update from an APK that did not ask for the access (granted above
-            # when it did) has no grant yet. Before the push, so a refusal leaves the data as it was: a new app has none, and an older APK's update is the one case
-            # that cannot be refused before the APK goes in
-            PROG.set(step='granting the app All files access')
-            ok, state = adb.storage_access(man['package'], grant=True)
-            if not ok: raise BuildError(f'the app needs All files access to read {target}, and the device did not grant it over adb ({state}): allow it on the device '
-                                        f'({ACCESS_HOW.format(name=man["name"])}), then install again')
-            say(f'{state}: the app reads its RomFS from {target}')
+        PROG.set(step='making the pack\'s folder')
+        adb.shell(f'mkdir -p {shlex.quote(files)} 2>&1; true', check=False)   # the installer makes it (the shell owns it; All files access lets the app write in it)
+        PROG.set(step='granting the app All files access')
+        ok, state = adb.storage_access(man['package'], grant=True)
+        if not ok: raise BuildError(f'the app needs All files access to read {files}, and the device did not grant it over adb ({state}): allow it on the device '
+                                    f'({ACCESS_HOW.format(name=man["name"])}), then install again')
+        say(f'{state}: the app reads its pack from {files}' + (f', its RomFS from {target}' if target else ''))
         if own and (now := adb.remote_sizes(target)) != there:   # again: an install with --replace-signer uninstalls first, and Android deletes the card folder with the app
             say(f'{target} changed during the install (an uninstall deletes it with the app): {len(now):,} of its {len(there):,} files are left')
             there = now; missing, other, extra = romfs_diff(rom, there); changed = [r for r in changed if there.get(r) == rom[r]]

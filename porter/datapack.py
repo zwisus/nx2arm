@@ -1,4 +1,4 @@
-# The data pack: everything the app reads from its files folder on the device (/sdcard/Android/data/<package>/files, front_player.c), as a folder beside the APK:
+# The data pack: everything the app reads from its files folder on the device (/sdcard/nsgame/<package>, front_android.c root_pick), as a folder beside the APK:
 #   mods/          the rewritten code modules (patch_nso.py's outputs)
 #   RomFS/         the game's files (the packed version's merged RomFS); the app's mode leaves it out: the pack points at the build folder's own RomFS (the manifest's romfs_at)
 #   aoc/<index>/   the DLC the player has
@@ -52,7 +52,11 @@ def tree_files(src):   # every file under a tree: the pack asks for their sizes 
     return (Path(root) / f for root, _, files in os.walk(src) for f in files)
 
 
-def files_folder(package): return f'/sdcard/Android/data/{package}/files'
+SHARED = '/sdcard/nsgame'   # where the packs live on the card, one folder per package: a folder the app makes itself under All files access, which survives the app's
+                            # uninstall (Android deletes Android/data/<package>/ with it) and that a file manager, another app or a card reader can reach
+
+
+def files_folder(package): return f'{SHARED}/{package}'
 
 
 SEEDABLE = ('RomFS', 'aoc')   # parts another port of the same game version on the device can give a new install (porter/install.py seed_from_sibling)

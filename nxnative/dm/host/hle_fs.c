@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
+#include "packfs.h"
 
 // Every take-over in this file runs on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury)
 #undef HLE_FORCE
@@ -41,6 +42,7 @@ static int g_nmnt;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
+static void pf_once(void) { static int done; if (!done) { done = 1; pf_init(); } }   // optional single-file data pack; a no-op without DM_PACKVOL
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
 static uint8_t g_fmode[65536];              // fd → open mode
 static uint8_t g_fsave[65536];              // fd → whether it is on a transactional save mount (the save write injection point only counts these)
@@ -188,6 +190,10 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
     g_nmnt++;
     pthread_mutex_unlock(&g_lock);
     if (txn_err) front_save_failed(txn_err);
+    if (!strncmp(dir, "@nx2c@", 6)) {   // a packed mount: the directory is a token, not a real path
+        if (pf_active()) { LOG("fs mount %s: → single-file data pack %s", name, getenv("DM_PACKVOL")); return RES_OK; }
+        LOG("[RED] fs mount %s: packed but DM_PACKVOL is not set or invalid", name); return RES_PATH_NOT_FOUND;
+    }
     if (!ro && !txn) mkdir(dir, 0755);
     LOG("fs mount %s: → %s%s%s", name, txn ? g_mnt[g_nmnt - 1].dir : dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", g_mnt[g_nmnt - 1].overlay[0] ? " (overlay first)" : "");
     // A read-only mount the host may not list: every lookup in it fails with EACCES and the game sees no files at all (issue #9: Mario vs. Donkey Kong then dereferenced a null at its first heap setup, which read as a crash of its own)
@@ -365,6 +371,15 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
         char normed[1024]; const char *rest = c + 1;
         if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) return 0; rest = normed; }   // only paths with "." components are normalized; the rest walk component by component as before
         if (g_mnt[i].overlay[0] && !create) return rom_overlay_path(&g_mnt[i], rest, out, n);
+        // A packed mount's directory is a token, not a real path: append the
+        // normalized rest lexically and let packfs resolve it in the container.
+        if (!strncmp(g_mnt[i].dir, "@nx2c@", 6)) {
+            char normed[1024]; const char *r = rest;
+            if (strstr(r, "/.")) { if (!norm_rest(r, normed, sizeof normed)) return 0; r = normed; }
+            int k = snprintf(out, n, "%s%s", g_mnt[i].dir, r);
+            if (k < 0 || k >= (int)n) { errno = ENAMETOOLONG; return 0; }
+            return 1;
+        }
         strlcpy(out, g_mnt[i].dir, n);
         while (*rest) {
             while (*rest == '/') rest++;
@@ -458,7 +473,11 @@ static size_t romfs_work_size(const char *dir) {
 }
 static int aoc_dir(char *dir, size_t n, int index) {
     const char *base = getenv("DM_AOC_DIR"); struct stat st;
-    return base && *base && snprintf(dir, n, "%s/%d", base, index) < (int)n && !stat(dir, &st) && S_ISDIR(st.st_mode);
+    if (!base || !*base || snprintf(dir, n, "%s/%d", base, index) >= (int)n) return 0;
+    if (!strncmp(dir, "@nx2c@", 6)) {
+        pf_once(); return pf_isdir(dir);   // a packed AOC folder; cache sizing uses the minimum below
+    }
+    return !stat(dir, &st) && S_ISDIR(st.st_mode);
 }
 HLE_FORCE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", "fsp-srv; add-on content reads the host directory directly, the cache is the size of its RomFS file table", Result, h_fs_QueryAocCache, size_t *out, int index) {
     char dir[1024];
@@ -481,7 +500,9 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
 int dm_mii_standin(const char *dir);
 static int sysdata_dir(char *dir, size_t n, uint64_t id) {
     char t[1024]; struct stat st; const char *own = getenv("DM_SYSDATA");
-    if (own && *own && snprintf(dir, n, "%s/%016llx", own, (unsigned long long)id) < (int)n && !stat(dir, &st) && S_ISDIR(st.st_mode)) {
+    if (own && *own && snprintf(dir, n, "%s/%016llx", own, (unsigned long long)id) < (int)n && !strncmp(dir, "@nx2c@", 6)) {
+        pf_once(); if (pf_isdir(dir)) { static uint64_t said; if (said != id) { said = id; LOG("fs system data %016llx: from the single-file pack", (unsigned long long)id); } return 1; }
+    } else if (own && *own && !stat(dir, &st) && S_ISDIR(st.st_mode)) {
         static uint64_t said; if (said != id) { said = id; LOG("fs system data %016llx: the player's own, %s", (unsigned long long)id, dir); }
         return 1;
     }
@@ -693,20 +714,32 @@ HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; the mount table is permanent, unmou
 
 // ---------- Files ----------
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) {
-    HP(path);
-    if (mode & (MODE_WRITE | MODE_APPEND)) RW();
-    int fd = open(hp, (mode & (MODE_WRITE | MODE_APPEND)) ? ((mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY);
-    if (fd < 0) return err_res("open", hp);
-    struct stat st; fstat(fd, &st);
-    if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
-    if (fd >= (int)sizeof g_fmode) die("fd beyond the table");
-    g_fmode[fd] = (uint8_t)mode; *out = (uint64_t)fd;
+    HP(path); pf_once();
+    int readonly = !(mode & (MODE_WRITE | MODE_APPEND));
+    if (!readonly) RW();
+    uint32_t vfd = 0; int perr = 0; int fd;
+    if (pf_open(hp, readonly, &vfd, &perr)) {
+        if (perr) { errno = perr; return err_res("pack open", hp); }
+        fd = (int)vfd;                 // a virtual fd: reads/size/close route to packfs
+    } else {
+        fd = open(hp, readonly ? O_RDONLY : ((mode & MODE_READ) ? O_RDWR : O_WRONLY));
+        if (fd < 0) return err_res("open", hp);
+    }
+    struct stat st; if (pf_fstat((uint32_t)fd, &st, &perr)) { if (perr) { errno = perr; return err_res("pack fstat", hp); } }
+    else fstat(fd, &st);
+    if (S_ISDIR(st.st_mode)) { if (PF_ISFD(fd)) pf_close((uint32_t)fd); else close(fd); return RES_PATH_NOT_FOUND; }
+    *out = (uint64_t)fd;
     int ro_mnt = 0;
-    { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; g_fsave[fd] = 0;
-      for (int i = 0; c && i < g_nmnt; i++) if (strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln)) { g_fsave[fd] = g_mnt[i].commit[0] != 0; ro_mnt = g_mnt[i].ro; } }
+    if (!PF_ISFD(fd)) {   // a container file has no real fd: no fd table, no zstd layer
+        if (fd >= (int)sizeof g_fmode) die("fd beyond the table");
+        g_fmode[fd] = (uint8_t)mode; g_fsave[fd] = 0;
+        { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0;
+          for (int i = 0; c && i < g_nmnt; i++) if (strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln)) { g_fsave[fd] = g_mnt[i].commit[0] != 0; ro_mnt = g_mnt[i].ro; } }
 #if defined(__ANDROID__)
-    if (zon()) { zf_close(fd); if (ro_mnt && !(mode & (MODE_WRITE | MODE_APPEND))) ZF(fd) = zf_open(fd); }   // a packed RomFS file (see zf_open)
-#else
+        if (zon()) { zf_close(fd); if (ro_mnt && readonly) ZF(fd) = zf_open(fd); }   // a packed RomFS file (see zf_open)
+#endif
+    }
+#if !defined(__ANDROID__)
     (void)ro_mnt;
 #endif
     fslog_init();
@@ -719,11 +752,17 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     size_t got = 0; int reprep = 0;
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
 #if defined(__ANDROID__)
-    if (zon() && ZF(h)) {   // a packed RomFS file: decompressed in user space, so a page protected again meanwhile faults into the tracker's handler as any guest write does
+    if (zon() && !PF_ISFD(h) && ZF(h)) {   // a packed RomFS file: decompressed in user space, so a page protected again meanwhile faults into the tracker's handler as any guest write does
         if (zf_read(ZF(h), (int)h, (uint64_t)off, buf, sz, &got)) { LOG("[RED] fs ReadFile: packed RomFS file fd %d at %#llx+%#zx could not be read or decompressed", (int)h, (long long)off, sz); errno = EIO; return err_res("packed read", "fd"); }
         sz = got;   // the loop below does nothing more
     }
 #endif
+    if (PF_ISFD(h)) {   // single-file data pack: read through the container
+        ssize_t rgot = 0; int perr = 0;
+        if (pf_pread((uint32_t)h, (uint8_t *)buf + got, (uint64_t)(sz - got), (uint64_t)off, &rgot, &perr) && perr) { errno = perr; return err_res("pack pread", "fd"); }
+        if (rgot > 0) got += (size_t)rgot;
+        *out = got; return RES_OK;
+    }
     while (got < sz) {
         ssize_t r = pread((int)h, (uint8_t *)buf + got, sz - got, off + got);
         if (r < 0) { if (errno == EINTR) continue;
@@ -781,6 +820,9 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
 }
 HLE_FORCE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", Result, h_fs_GetFileSize, int64_t *out, uint64_t h) {
     if (!h) return RES_FAIL;
+    if (PF_ISFD(h)) { struct stat st; int perr = 0;
+        if (pf_fstat((uint32_t)h, &st, &perr) && !perr) { *out = (int64_t)st.st_size; return RES_OK; }
+        return err_res("pack fstat", "fd"); }
 #if defined(__ANDROID__)
     if (zon() && ZF(h)) { *out = (int64_t)ZF(h)->raw; return RES_OK; }   // a packed RomFS file: the original's size
 #endif
@@ -796,6 +838,7 @@ HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)
 HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { (void)h; return RES_OK; }
 HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) {
     if (!h) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0
+    if (PF_ISFD(h)) { pf_close((uint32_t)h); return; }
     g_fmode[(int)h & 0xffff] = 0; g_fsave[(int)h & 0xffff] = 0; if (zon()) zf_close((int)h);
     close((int)h); }
 HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { return g_fmode[(int)h & 0xffff]; }
@@ -869,8 +912,9 @@ HLE_FORCE("_ZN2nn2fs10RenameFileEPKcS2_", "fsp-srv → rename(2)", Result, h_fs_
 // The Great Ace Attorney Chronicles (SDK 10) imports it; a directory carries its guest name the same way as a file
 HLE_FORCE("_ZN2nn2fs15RenameDirectoryEPKcS2_", "fsp-srv → rename(2) of a directory", Result, h_fs_RenameDir, const char *from, const char *to) { return rename_entry(from, to); }
 HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → stat(2)", Result, h_fs_GetEntryType, int32_t *out, const char *path) {
-    HP(path); struct stat st;
-    if (stat(hp, &st)) return err_res("stat", hp);
+    HP(path); struct stat st; int perr = 0;
+    if (pf_stat(hp, &st, &perr)) { if (perr) { errno = perr; return err_res("pack stat", hp); } }
+    else if (stat(hp, &st)) return err_res("stat", hp);
     *out = S_ISDIR(st.st_mode) ? ENT_DIR : ENT_FILE; return RES_OK;
 }
 
@@ -910,9 +954,18 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     free(resolved); free(rel); free(guest); free(parent); free(all); free(names); free(roots);
 }
 HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) {
-    HP(path); DIR *d = opendir(hp);
-    if (!d) return err_res("opendir", hp);
-    dirh_t *h = calloc(1, sizeof *h); h->d = d; strlcpy(h->path, hp, sizeof h->path); h->mode = mode;
+    HP(path); pf_once();
+    dirh_t *h = calloc(1, sizeof *h); strlcpy(h->path, hp, sizeof h->path); h->mode = mode;
+    if (pf_isdir(hp)) {   // a packed directory: snapshot the container, no real DIR* needed
+        h->snap = calloc(4096, sizeof *h->snap);
+        if (!h->snap) die("packed directory snapshot allocation failed");
+        int n = pf_snapshot(hp, h->snap, 4096);
+        if (n < 0) { free(h->snap); free(h); errno = ENOENT; return err_res("opendir", hp); }
+        h->nsnap = n; h->ro = 1; *out = (uint64_t)h; return RES_OK;
+    }
+    DIR *d = opendir(hp);
+    if (!d) { free(h); return err_res("opendir", hp); }
+    h->d = d;
     const char *c = strchr(path, ':');
     if (c) for (int i = 0; i < g_nmnt; i++) if (strlen(g_mnt[i].name) == (size_t)(c - path) && !strncmp(g_mnt[i].name, path, (size_t)(c - path))) {
         h->ro = g_mnt[i].ro;
@@ -941,7 +994,7 @@ HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandl
 }
 HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → closedir(3)", void, h_fs_CloseDirectory, uint64_t hh) {
     if (!hh) return;   // the game also closes after a failed open (handle 0): nothing to do in the original either
-    dirh_t *h = (dirh_t *)hh; closedir(h->d); if (h->od) closedir(h->od); free(h->snap); free(h);
+    dirh_t *h = (dirh_t *)hh; if (h->d) closedir(h->d); if (h->od) closedir(h->od); free(h->snap); free(h);
 }
 
 // ---------- Overloads from newer SDKs (SDK 16: MountRom without a cache, ReadFile without the bytes-read output / with read options, directory entry count) ----------

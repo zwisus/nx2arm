@@ -159,7 +159,7 @@ class HostDevice(Adb):   # porter host's made-up device: a port's data pack (nx2
         if cmd.startswith('ls '): return '\n'.join(n.split('/', 1)[1] for n in self.files if n.startswith('mods/')) + '\n'
         if cmd.startswith('cat '):
             path = cmd.split()[1].strip("'")
-            return next((v for k, v in self.files.items() if path.endswith('/files/' + k)), '')
+            return next((v for k, v in self.files.items() if path == f'{datapack.files_folder(PKG)}/{k}'), '')
         return ''
 
 

@@ -25,7 +25,7 @@ row is removed from env.txt.
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
-from porter import profiles_layer, toolchain
+from porter import datapack, profiles_layer, toolchain
 from porter.paths import DM
 from porter.upstream import BuildError, say
 
@@ -68,9 +68,9 @@ def profile_landscape(tid: str) -> bool:
 
 
 def game_files_dir(package: str) -> str:
-    """Where the exported game reads its files from: its own external directory, the one the system gives every
-    app (the host's front takes it from the package's own path, so the APK carries nothing about it)."""
-    return f'/storage/emulated/0/Android/data/{package}/files'
+    """Where the exported game reads its files from: the shared folder on the card, one per package (the host's front picks it from the
+    package's own path, so the APK carries nothing about it; an older port's own external directory is its fallback)."""
+    return datapack.files_folder(package)
 
 
 def _profile_value(tid: str, key: str) -> str:

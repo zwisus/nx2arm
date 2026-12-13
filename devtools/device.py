@@ -46,7 +46,7 @@ ADB_EXE = str(find_adb() or 'adb')
 SERIAL = _serial(_c, ADB_EXE)
 ADB = [ADB_EXE] + (['-s', SERIAL] if SERIAL else [])
 PKG = _package(_c)
-FILES = f'/sdcard/Android/data/{PKG}/files'   # the app's files folder: log.txt, env.txt, ctl.txt, the data pack
+FILES = f'/sdcard/nsgame/{PKG}'   # the app's files folder: log.txt, env.txt, ctl.txt, the data pack
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--sh']:

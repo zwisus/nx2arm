@@ -126,8 +126,8 @@ PATH. The wrapper execs the payload's clang (which is already a patched ELF) —
   thrashes in the swap for tens of minutes and looks like a hang. Kill the game first.
 - **`files/tmp/` holds the earlier rounds' leftovers.** A stale `dis.py` there shadows the stdlib's `dis` (the
   script's own folder is first on `sys.path`): put your scripts in a folder of their own.
-- **The app's own files are only reachable as the app** (`run-as com.nx.android`); the shell cannot read
-  `/sdcard/Android/data/<pkg>/files`.
+- **The app's pack is in `/sdcard/nsgame/<pkg>`**, which the shell reads and writes like any other folder on the card (the app's own `Android/data/<pkg>/files`
+  is only reachable as the app: `run-as com.nx.android`).
 - **The player's pack is the player's**: the host writes there (the pipeline's caches, the save). A walkthrough
   copies the pack into a scratch folder first and runs against the copy.
 - **The picture's time is what the game sees**: the host logs it as the output buffer's time

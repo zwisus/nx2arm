@@ -1,7 +1,7 @@
 // Android port: the host front end (dm/host/front.h), in two forms.
 //   dmhost executable (adb shell): headless, the guest runs on the calling thread as on the Mac without DM_WINDOW; no window, no input, no text entry.
-//   libdmhost.so in the app (a NativeActivity, no Java): ANativeActivity_onCreate lays out the game's files in the app's external files folder
-//   (/sdcard/Android/data/<package>/files: mods/ = the rewritten modules, RomFS/ (or env.txt's DM_ROMFS: romfs_readable), shaders.dmsv; env.txt = KEY=VALUE switches; log.txt = the log), keeps saves in
+//   libdmhost.so in the app (a NativeActivity, no Java): ANativeActivity_onCreate lays out the game's files in the pack's folder on the card
+//   (/sdcard/nsgame/<package>, root_pick below; the app's own external directory when that folder is not usable: mods/ = the rewritten modules, RomFS/ (or env.txt's DM_ROMFS: romfs_readable), shaders.dmsv; env.txt = KEY=VALUE switches; log.txt = the log), keeps saves in
 //   internal storage, and starts the host on a thread of its own. The window goes to the Vulkan backend's swapchain (dm_front_window); game controllers
 //   (KEYCODE_BUTTON_*, sticks, triggers, hat) are each a player of their own, the first one used player 1 (pad_slots.h); touches go to the game's touch screen and
 //   the touch gamepad is player 1's; shaking the device shakes player 1's controller and turning it turns the controller's six-axis sensor (the gyroscope);
@@ -1973,6 +1973,7 @@ static void open_access_page(JNIEnv *E, jobject a, int sdk) {   // the app's All
 }
 static int romfs_readable(JNIEnv *E, jobject activity, const char *internal, int sdk) {   // 0: the game cannot read its RomFS, and the app ends
     const char *r = getenv("DM_ROMFS"), *own[] = {g_root, internal}; char rr[4096], orr[4096];
+    if (r && !strncmp(r, "@nx2c@", 6)) return 1;   // a single-file data pack: the host reads it from the container, not shared storage
     const char *rp = r && realpath(r, rr) ? rr : r;   // canonical paths: /sdcard/… is the /storage/emulated/0/… Android names the files folder by
     for (int i = 0; i < 2; i++) { const char *o = own[i] && realpath(own[i], orr) ? orr : own[i]; size_t n = o ? strlen(o) : 0;
         if (!rp || (n && !strncmp(rp, o, n) && (rp[n] == '/' || !rp[n]))) return 1; }   // the app's own folders need no permission
@@ -2081,6 +2082,9 @@ int dm_front_boot(const char *root, const char *internal, int32_t dpi, int32_t s
     { pthread_t w; if (!pthread_create(&w, NULL, pad_watch, jvm)) pthread_detach(w); }
     { pthread_t w; if (!pthread_create(&w, NULL, temp_watch, jvm)) pthread_detach(w); }
     LOG("NX2A host on Android: files %s, RomFS %s, saves %s", g_root, getenv("DM_ROMFS"), internal);
+    { const char *sh = getenv("DM_ROOT_SHARED");
+      if (sh && !atoi(sh)) LOG("[root] the pack is in the app's own folder: /sdcard/nsgame/<package> is not readable and writable here (All files access not granted, "
+                               "or the pack was installed by an earlier porter). Install again, or allow the app All files access in Settings"); }
     // The game's main thread: a 16 MB stack mapped here and handed over whole (pthread_attr_setstack), so the range pthread_getattr_np reports, which
     // svcQueryMemory gives the game as its main thread stack (hle_svc.c), is exactly mapped memory: IL2CPP's garbage collector scans that range from
     // its bottom, and with bionic's own stack the bottom of the reported range was not readable (SIGSEGV at main+0x2a59b4). A guard page sits below it.
@@ -2091,6 +2095,30 @@ int dm_front_boot(const char *root, const char *internal, int32_t dpi, int32_t s
     pthread_t t; if (pthread_create(&t, &at, host_thread, NULL)) LOG("[RED] cannot start the host thread"); else pthread_detach(t);
     pthread_attr_destroy(&at);
     return 0;
+}
+// ---- the pack's folder on the card: /sdcard/nsgame/<package> ----
+// The pack used to live in the app's own external directory (/sdcard/Android/data/<package>/files), which Android deletes with the app and which no file manager, no
+// other app and no card reader can open. It lives in /sdcard/nsgame/<package> now, which porter install makes and fills (datapack.files_folder): All files access, which
+// the APK asks for (mkapk.py) and the installer grants over adb, is what lets the app read and write there. A device where the folder is not usable (an APK made before
+// this, no grant yet, a card that does not hold it) keeps the app's own external directory, so an older port's pack still runs.
+static int root_pick(ANativeActivity *act, char *out, size_t n) {
+    const char *own = act->externalDataPath ? act->externalDataPath : act->internalDataPath;
+    const char *internal = act->internalDataPath;
+    char pkg[128] = "";
+    if (!own) { out[0] = 0; return 0; }
+    const char *s = internal ? strstr(internal, "/data/user/") : NULL;
+    if (s) s = strchr(s + 11, '/');                            // /data/user/<user>/<package>/files
+    else if (internal && (s = strstr(internal, "/data/data/"))) s += 10;   // /data/data/<package>/files, an older system
+    else s = NULL;
+    if (s && s[1]) {
+        const char *e = strchr(s + 1, '/'); size_t len = e ? (size_t)(e - (s + 1)) : strlen(s + 1);
+        if (len && len < sizeof pkg) { memcpy(pkg, s + 1, len); pkg[len] = 0; }
+    }
+    if (!pkg[0]) { snprintf(out, n, "%s", own); return 0; }
+    char dir[600]; snprintf(dir, sizeof dir, "/sdcard/nsgame/%s", pkg);
+    mkdir("/sdcard/nsgame", 0777); mkdir(dir, 0777);           // made by the installer; the app makes them when it is run first (it owns what it makes)
+    if (access(dir, R_OK | W_OK | X_OK)) { snprintf(out, n, "%s", own); return 0; }
+    snprintf(out, n, "%s", dir); return 1;
 }
 // ---- NativeActivity 的壳：回调表、窗口标志与队列线程是它的事；引导交给上面的中性入口 ----
 __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActivity *act, void *saved, size_t saved_size) {
@@ -2109,11 +2137,14 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     if (activity_class) g_exit_method = (*env)->GetMethodID(env, activity_class, "exitGame", "()V");   // the pause menu's Exit game (menu_exit); absent in the standalone shell
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     if (activity_class) (*env)->DeleteLocalRef(env, activity_class);
-    const char *root = act->externalDataPath ? act->externalDataPath : act->internalDataPath;
+    char rootbuf[512];
+    int shared = root_pick(act, rootbuf, sizeof rootbuf);
+    const char *root = rootbuf;
     {   // the launching intent may name another folder (a hosting app with several games in one package)
         const char *named = intent_data_root(env, act);
-        if (named && named[0]) root = named;
+        if (named && named[0]) { root = named; shared = 0; }
     }
+    setenv("DM_ROOT_SHARED", shared ? "1" : "0", 1);   // dm_front_boot's log line: the pack is in the app's own folder, and why
     if (dm_front_boot(root, act->internalDataPath, dpi, sdk, act->vm, env, act->clazz, act->assetManager)) return;
     dm_haptics_android_start(act->vm, act->env, act->clazz, atomic_load(&g_set_rumble)); dm_lan_android_start(act->vm, act->env, act->clazz);
     dm_front_input_start();

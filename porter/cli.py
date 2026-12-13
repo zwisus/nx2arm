@@ -56,7 +56,8 @@ def _parser():
     _romfs_at(po, 'with --install: ')
     po.add_argument('--jobs', type=int, default=os.cpu_count() or 8)
     po.add_argument('--progress', default='auto', choices=('auto', 'bar', 'lines', 'json', 'off'), help='json: one JSON event per line, for the GUI')
-    ins = sub.add_parser('install', help='install a port made earlier'); ins.add_argument('data', help='the data pack folder (<App>-data)'); ins.add_argument('--apk', help='the APK (default: <App>.apk beside the pack)')
+    pk = sub.add_parser('pack', help="pack a data pack's bulk trees into one NX2C file (single-file data pack; docs/PC_PACKAGING_ZH.md)"); pk.add_argument('data', help='the data pack folder (<App>-data)'); pk.add_argument('-o', '--out', help='the container file (default: <App>.nx2c beside the pack)'); pk.add_argument('--keep-tree', action='store_true', help='leave RomFS/aoc/sysdata in the pack folder after packing (default: remove them, keeping only the loose files)'); pk.add_argument('--progress', default='lines', choices=('auto', 'bar', 'lines', 'json', 'off'))
+    ins = sub.add_parser('install', help='install a port made earlier'); ins.add_argument('data', help='the data pack folder (<App>-data) or a packed folder made by "porter pack"'); ins.add_argument('--apk', help='the APK (default: <App>.apk beside the pack)'); ins.add_argument('--single-file', action='store_true', help='install the NX2C container beside the pack as one file (the pack folder must have been made by "porter pack")')
     ins.add_argument('--device', default=''); ins.add_argument('--replace-signer', action='store_true'); ins.add_argument('--progress', default='auto', choices=('auto', 'bar', 'lines', 'json', 'off'))
     _romfs_at(ins)
     dv = sub.add_parser('devices', help='the devices adb sees'); dv.add_argument('--json', action='store_true')
@@ -176,11 +177,25 @@ def cmd_port(a):
     return _with_progress(a.progress, lambda: pipeline.emit_result(pipeline.Port(opts).run()))
 
 
+def cmd_pack(a):
+    from porter import singlefile
+    def go():
+        s = singlefile.pack(a.data, a.out, keep_tree=a.keep_tree)
+        print(f'{s["container"]}: {s["files"]:,} files in {s["container_bytes"] / 2**20:.1f} MB container')
+        print(f'env.txt: {s["env_rows"]} rows (DM_PACKVOL + mount tokens); removed from the pack: {", ".join(s["removed"]) or "nothing"}')
+        print(f'loose files left: {", ".join(s["loose"])}')
+        return s
+    return _with_progress(a.progress, go)
+
+
 def cmd_install(a):
-    from porter import config, datapack, install, toolchain
+    from porter import config, datapack, install, toolchain, singlefile
     from porter.upstream import BuildError, PROG
     def go():
         data = Path(a.data).resolve()
+        if a.single_file:
+            info = singlefile.install_layout(data)   # fails early if "porter pack" was not run
+            print(f'single-file data pack: {info["container"]} ({info["entries"]:,} entries, {info["bytes"] / 2**20:.1f} MB)')
         apk = Path(a.apk) if a.apk else data.with_name(data.name.removesuffix('-data') + '.apk')
         PROG.plan(1)
         cfg = config.load()
@@ -281,4 +296,4 @@ def cmd_driver(a):   # porter driver and porter host: the installed APK rebuilt 
 def main(argv):
     if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8', errors='replace')   # game names and progress bars on a Windows console
     a = _parser().parse_args(argv)
-    return {'doctor': cmd_doctor, 'profiles': cmd_profiles, 'inspect': cmd_inspect, 'port': cmd_port, 'install': cmd_install, 'devices': cmd_devices, 'tools': cmd_tools, 'config': cmd_config, 'saves': cmd_saves, 'driver': cmd_driver, 'host': cmd_driver}[a.cmd](a)
+    return {'doctor': cmd_doctor, 'profiles': cmd_profiles, 'inspect': cmd_inspect, 'port': cmd_port, 'pack': cmd_pack, 'install': cmd_install, 'devices': cmd_devices, 'tools': cmd_tools, 'config': cmd_config, 'saves': cmd_saves, 'driver': cmd_driver, 'host': cmd_driver}[a.cmd](a)

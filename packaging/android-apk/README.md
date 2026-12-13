@@ -176,7 +176,7 @@ in-app SDK downloader any more: one archive, one stamp, and the environment is e
 - **Says what a port is**: the pack's manifest carries the profile's own status, so the library shows an experimental port as one
   (`experimental` = the game was never brought up on Android: it may stop at a path that was never walked).
 - **Installs the APK** with the system installer (the app hands it over; Android asks the user).
-- **Copies the data pack** into the game's own folder (`/sdcard/Android/data/<package>/files`), where the game reads it.
+- **Copies the data pack** into the shared folder on the card (`/sdcard/nsgame/<package>`), where the game reads it.
 - **No adb**: Google ships platform-tools for Linux as x86-64 only, so they cannot run on an ARM64 phone. The tool
   cannot install on a device by itself. The games whose shaders sit in Oodle-compressed archives (Pokémon Legends) are
   ported on the phone all the same: the phone is the ARM64 machine that runs the game's own decoder, so the port decodes

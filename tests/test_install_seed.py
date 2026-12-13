@@ -7,8 +7,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 from porter import datapack, install   # noqa: E402
 
-A = '/sdcard/Android/data/org.example.game/files'
-B = '/sdcard/Android/data/org.example.game.test/files'
+A = datapack.files_folder('org.example.game')
+B = datapack.files_folder('org.example.game.test')
 
 
 class FakeAdb:
@@ -17,8 +17,12 @@ class FakeAdb:
 
     def shell(self, cmd, **kw):
         self.cmds.append(cmd)
-        if cmd.startswith('ls -d /sdcard/Android/data/*/files/nx2a-data.json'):
-            return '\n'.join(sorted(p for p in self.fs if re.fullmatch(r'/sdcard/Android/data/[^/]+/files/nx2a-data.json', p)))
+        if cmd.startswith(f'ls -d {datapack.SHARED}/*/{datapack.MANIFEST} /sdcard/Android/data/*/files/{datapack.MANIFEST}'):
+            def is_manifest(p):   # the two folders a pack can be in: the shared one, and the app's own external folder of an older port
+                parts = p.split('/')
+                return (len(parts) == 5 and p.startswith(datapack.SHARED + '/') or len(parts) == 7 and p.startswith('/sdcard/Android/data/')) \
+                    and parts[-1] == datapack.MANIFEST
+            return '\n'.join(sorted(p for p in self.fs if is_manifest(p)))
         if m := re.fullmatch(r'mkdir -p (\S+) && cp -r (\S+) (\S+)', cmd):
             src, dst = shlex.split(m.group(2))[0], shlex.split(m.group(3))[0].rstrip('/')
             part = src.rsplit('/', 1)[1]
